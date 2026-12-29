@@ -1,6 +1,6 @@
 # DUCO Gateway (Raspberry Pi)
 
-**v0.1.0 — experimental test candidate, read-only.** An independent Python bridge for
+**v0.1.1 — experimental, read-only; end-to-end live test passed.** An independent Python bridge for
 a DucoBox Silent and Home Assistant via local MQTT. This is not an official DUCO
 product. No Internet or cloud service is needed during operation.
 
@@ -32,7 +32,7 @@ the systemd service. Password input is hidden. Credentials are stored in a
 restricted local configuration file, never in the Git repository. The systemd
 service starts automatically after a reboot.
 
-A previously installed v0.1.0 service is not overwritten by the installer.
+An existing service is not overwritten by the installer.
 To check the active service:
 
 ```sh
@@ -62,9 +62,13 @@ MQTT or SSH ports to the Internet.
 
 The parser was tested offline against observed responses from a Silent
 BMB-BASIC 2V3, firmware 14033.5.4.0 (115200 8N1 with a 4 ms inter-character
-delay). Serial communication with that box was verified separately. Full
-gateway-to-broker-to-HA operation and restart recovery on a physical Pi are
-**pending validation**. Other models are not claimed to be supported yet.
+delay). On 29 December 2026, the initial 0.3-second USB serial settle time
+caused a first-command timeout on this board. Increasing it to 2 seconds
+resolved the observed installation failure; the physical Raspberry Pi then
+started the service and all eight Home Assistant MQTT sensors received valid
+measurements, including subsequent updates. Reboot recovery and operation
+with WAN disconnected remain **pending validation**. Other models are not
+claimed to be supported yet.
 If required fields are missing or a reply is malformed, the gateway does not
 publish guessed readings.
 

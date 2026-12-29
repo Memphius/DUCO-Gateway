@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 BASE = "duco/gateway"
 SAFE_COMMANDS = frozenset(("SensorInfo", "FanSpeed", "Network", "SensorCtrlInfo"))
 # label, unit, device_class, state_class
@@ -92,7 +92,8 @@ def snapshot(path):
     with serial.Serial(path, 115200, timeout=0.1, write_timeout=2,
                        xonxoff=False, rtscts=False, dsrdtr=False,
                        exclusive=True) as ser:
-        time.sleep(0.3)
+        # Allow older DUCO firmware and the USB UART to settle before the first command.
+        time.sleep(2)
         return parse(*(read_command(ser, cmd) for cmd in
                       ("SensorInfo", "FanSpeed", "Network", "SensorCtrlInfo")))
 
