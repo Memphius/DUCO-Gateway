@@ -11,8 +11,8 @@ FLAG=$DIR/control-enabled
 sudo -v
 [[ $(systemctl show -p User --value "$SERVICE") == "$(id -un)" ]] || {
     echo "STOP: service account does not match."; exit 1; }
-grep -q '^VERSION = "1.0.0"$' "$DIR/gateway.py" || {
-    echo "STOP: installed gateway is not v1.0.0."; exit 1; }
+grep -q '^VERSION = "1.1.3"$' "$DIR/gateway.py" || {
+    echo "STOP: installed gateway is not v1.1.3."; exit 1; }
 [[ -d /var/lib/duco-gateway && -w /var/lib/duco-gateway ]] || {
     echo "STOP: persistent state directory unavailable."; exit 1; }
 exec 9>/var/lib/duco-gateway/commissioning.lock

@@ -1,5 +1,92 @@
 # Release history
 
+## 1.1.4 — 29 December 2026
+
+- Previous humidity test: the 65% RAM write succeeded; the node-specific
+  save was uncertain, and actual power interruption restored 70%. The
+  baseline was verified and archived without firmware writes.
+- On the same firmware, DataInfo returned all eight modules OK and Help
+  DataSave confirmed the command.
+- Sensor setpoint commissioning now attempts DataSave once, only locally,
+  after separate DATASAVE ALL consent and exact healthy module-layout and
+  45-parameter checks. DataSave may save other unsaved board data; this is not
+  a complete memory backup. Fan commissioning keeps its existing method.
+- Retain the pending transaction even after a successful sensor save reply
+  until actual power interruption plus fresh matching readback and operator
+  confirmation. A save intent prohibits replay. Baseline acceptance and
+  explicit restore recovery are read-only when the physical box already
+  matches the expected post-cycle configuration.
+- No MQTT-triggered persistent writes, changes to ventilation profiles or
+  automatic re-enabling of active control.
+- Field evidence: the humidity proposal changed 70% to 65% RH, all 45
+  monitored settings matched, and DataSave was sent once; its acknowledgement
+  timed out. After an operator-confirmed power interruption, the target
+  still matched and all eight module descriptors reported OK. Read-only
+  acceptance archived the transaction. The service restarted in monitoring
+  mode with no pending or owned boost state. The boot counter was unchanged,
+  so this is not automatic power-cycle detection.
+- CO2 stayed at 800 ppm; CO2 writes, persistence and actual control response
+  remain experimental and untested. This is not a measured airflow or
+  room-humidity improvement claim.
+
+## 1.1.3 — SERVICE discovery hotfix (validation build)
+
+Live HA validation of 1.1.2 showed that service and profile entities were still
+attached to the parent device. Correct the discovery schema: the
+`child_device` mapping belongs inside `device` in single-component MQTT
+discovery. Preserve discovery topics, unique IDs, all firmware read/write
+logic, and the local commissioning gate. Child-device migration remains
+to be verified on the live HA instance.
+
+
+## 1.1.2 — SERVICE configuration (validation build)
+
+- Move the service and native profile diagnostics into a linked MQTT SERVICE
+  child device, preserving the original entity unique IDs/topics.
+- Show humidity/CO2 hysteresis and humidity-rise flag, current inventory
+  age and readout status. Preserve confirmed display data across incomplete
+  rereads; no stale data authorises a proposal or write.
+- Add non-optimistic, time-limited humidity/CO2 proposal numbers, a discard
+  button and proposal-status sensor. A broker message only changes a private
+  draft; firmware writes require a supervised local confirmation.
+- Generalise the existing commissioning journal/verification to the two
+  explicit setpoints, with baseline, identity and full 45-setting readback,
+  recovery and no write replay. Keep the existing fan commissioning gates.
+- Document every entity and the distinction between local controls, physical
+  settings, proposals and readback. Live setpoint persistence and HA discovery
+  were pending at this stage; see the later 1.1.4 evidence.
+
+
+## 1.1.1 — test build
+
+- Fix firmware stand parameters becoming unknown for up to 15 minutes after
+  UART reconnection. Read profile parameters independently from optional
+  diagnostics, with two matching reads after validating the board and core.
+- Display the last confirmed settings with Actueel/Verouderd/Onbekend status
+  and UTC confirmation timestamp; automatically retry incomplete reads after
+  30 seconds and refresh on reconnect or every 15 minutes.
+- Keep stale display values separate from the mandatory fresh control
+  preflight. Existing MQTT topics, local settings, limits, timers and recovery
+  gates are preserved.
+- Direct SSH read on the known board confirmed 10/100% AUTO, 15/50/100%
+  manual settings and 15 min firmware timeout. This is readback evidence,
+  not validation of native manual-mode activation or hardware expiry.
+- Field validation was pending at this stage; see 1.1.4.
+
+## 1.1.0 — test build
+
+- Boost settings support 0 to the locally verified ceiling (at most 98%) and
+  15/30/45/60 min for every permitted positive percentage; zero means AUTO.
+- Clear last-command feedback, without optimistic start or hidden retries.
+- Read-only inventory of exact firmware manual-level parameters via
+  NodeConfigGet 1. Named low/middle/high presets use fresh matching reads and
+  the already verified percentage override, **not** a native MAN/CNT command.
+- Independently adjustable local preset percentages, persistent locally; no
+  firmware configuration writes. Explicit switching releases the previous
+  owned override first; demand and local/physical limit checks remain.
+- Existing device IDs, passwords, serial configuration, commissioning archive
+  and ownership recovery preserved. Read-only default; field validation pending.
+
 ## 1.0.0 — 29 December 2026
 
 - Consolidated monitoring, local control, diagnostics, commissioning, offline install/upgrade and rolling recovery.

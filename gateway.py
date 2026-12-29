@@ -16,13 +16,14 @@ import sys
 import threading
 import time
 
-VERSION = "1.0.0"
+VERSION = "1.1.4"
 BASE = "duco/gateway"
 SAFE_COMMANDS = frozenset(("SensorInfo", "FanSpeed", "Network", "SensorCtrlInfo"))
 DIAGNOSTIC_COMMANDS = ("SwVersion", "BoardInfo", "CoreGetError", "Help /all")
 MEASURE_COMMANDS = ("SensorInfo", "FanSpeed", "Network", "SensorCtrlInfo")
 DIAGNOSTIC_INTERVAL = 900
 SERVICE_COMMANDS = ("FanParaGet", "SensorCtrlParaGet", "VentCtrlParaGet")
+PROFILE_COMMAND = "NodeConfigGet 1"
 # label, unit, device_class, state_class
 SENSORS = {
     "humidity": ("Luchtvochtigheid", "%", "humidity", "measurement"),
@@ -83,7 +84,8 @@ def parse(sensor, fan, network, control):
                 override_raw=int(box["ovrl"]))
 
 def read_command(ser, command):
-    if command not in SAFE_COMMANDS and command not in DIAGNOSTIC_COMMANDS and command not in SERVICE_COMMANDS:
+    if (command not in SAFE_COMMANDS and command not in DIAGNOSTIC_COMMANDS
+            and command not in SERVICE_COMMANDS and command != PROFILE_COMMAND):
         raise ValueError("Niet toegestaan serial commando")
     return exchange(ser, command, char_delay=0.004)
 
@@ -124,7 +126,7 @@ def exchange(ser, command, cleanup=False, char_delay=0.004, timeout=8):
 def safe_read_detail(err):
     if isinstance(err, TimeoutError):
         msg = str(err)
-        for cmd in (*MEASURE_COMMANDS, *DIAGNOSTIC_COMMANDS, *SERVICE_COMMANDS):
+        for cmd in (*MEASURE_COMMANDS, *DIAGNOSTIC_COMMANDS, *SERVICE_COMMANDS, PROFILE_COMMAND):
             if re.fullmatch(re.escape(cmd) + r": incomplete prompt \(\d{1,5} bytes\)", msg):
                 return " (" + msg + ")"
     return ""
@@ -186,6 +188,17 @@ class SerialLink:
         if first != second:
             raise ValueError("Fan limits inconsistent")
         return bounded_boost_limit(first, self.ceiling)
+
+    def read_manual_profiles(self, cancelled=lambda: False):
+        if cancelled():
+            raise InterruptedError("Profile refresh deferred")
+        first = parse_manual_profiles(read_command(self.open(), PROFILE_COMMAND))
+        if cancelled():
+            raise InterruptedError("Profile refresh deferred")
+        second = parse_manual_profiles(read_command(self.open(), PROFILE_COMMAND))
+        if first != second:
+            raise ValueError("Manual profile reads inconsistent")
+        return first
 
     def set_override(self, value, cleanup=False):
         # No caller-supplied command or arbitrary parameter can reach the UART.
@@ -336,7 +349,43 @@ CONTROL_BASE = BASE + "/control"
 PREVIEW_CEILING = 80
 HIGH_PREVIEW_CEILING = 90
 MAX_PREVIEW_CEILING = 98
-PERCENTAGES = tuple(range(20, MAX_PREVIEW_CEILING + 1))
+# Zero is a user-facing AUTO request, NEVER a zero-flow UART write.
+PERCENTAGES = tuple(range(1, MAX_PREVIEW_CEILING + 1))
+PRESETS = ("AUTO", "Laag", "Midden", "Hoog", "Boost")
+PROFILE_KEYS = {"Laag": "manual_low", "Midden": "manual_middle", "Hoog": "manual_high"}
+PROFILE_FIELDS = {
+    1: ("AutoMin", "auto_min", "%"), 2: ("AutoMax", "auto_max", "%"),
+    7: ("Manual 1", "manual_low", "%"), 8: ("Manual 2", "manual_middle", "%"),
+    9: ("Manual 3", "manual_high", "%"), 10: ("Manual Timeout", "manual_timeout", "min"),
+}
+PROFILE_REFRESH_INTERVAL = 900
+PROFILE_MAX_AGE = 1200
+PROFILE_RETRY_INTERVAL = 30
+
+def parse_manual_profiles(raw):
+    """Read only indices/labels observed on firmware 14033.5.4.0.
+    Native MAN/CNT state activation has NOT been verified on USB.
+    Never use a configuration write to select an operational state.
+    """
+    values = {}
+    for line in raw.splitlines():
+        idx = re.match(r"\s*(\d+)\.", line)
+        if not idx or int(idx[1]) not in PROFILE_FIELDS:
+            continue
+        label, key, unit = PROFILE_FIELDS[int(idx[1])]
+        match = re.fullmatch(r"\s*\d+\.\s*" + re.escape(label) +
+                             r"\s*:\s*(\d+)\s*" + re.escape(unit) +
+                             r"\s*(?:\[[0-9: -]+\])?\s*", line, re.I)
+        if not match or key in values:
+            raise ValueError("Unexpected or duplicate manual profile field")
+        values[key] = int(match[1])
+    if set(values) != {v[1] for v in PROFILE_FIELDS.values()}:
+        raise ValueError("Incomplete manual profile")
+    if not (0 <= values["auto_min"] <= values["auto_max"] <= 100 and
+            0 <= values["manual_low"] <= values["manual_middle"] <= values["manual_high"] <= 100 and
+            1 <= values["manual_timeout"] <= 9995):
+        raise ValueError("Invalid manual profile values")
+    return values
 
 def bounded_boost_limit(fan, ceiling=PREVIEW_CEILING):
     if type(ceiling) is not int or ceiling not in (PREVIEW_CEILING, HIGH_PREVIEW_CEILING, MAX_PREVIEW_CEILING):
@@ -347,7 +396,7 @@ def bounded_boost_limit(fan, ceiling=PREVIEW_CEILING):
         raise ValueError("Configured limit too low for boost slider")
     return choices[-1]
 
-DURATIONS = (15, 30, 60)
+DURATIONS = (15, 30, 45, 60)
 # DUCO acknowledges a command before its ventilation target necessarily settles.
 # Read at most six times, with a monotonic 8 s verification window; an already
 # running serial query can take up to its own 8 s timeout. Never resend a boost.
@@ -356,7 +405,57 @@ START_PREFLIGHT_WINDOW = 35.0
 CONFIRM_ATTEMPTS = 6
 CONFIRM_WINDOW = 8.0
 CONFIRM_DELAY = 0.8
-COMMANDS = {"percent", "duration", "start", "auto"}
+COMMANDS = {"percent", "duration", "start", "auto", "preset", "low", "middle", "high", "preset_defaults"}
+PROFILE_SETTING_KEYS = {"low": "manual_low", "middle": "manual_middle", "high": "manual_high"}
+PROFILE_SETTINGS_PATH = Path("/var/lib/duco-gateway/preset-settings.json")
+
+class PresetSettings:
+    """Persist only optional user percentages. Never store or replay a command."""
+    def __init__(self, path=None):
+        self.path = Path(path) if path is not None else None
+        self.values = {}
+        self.valid = True
+        if self.path is not None and self.path.exists():
+            try:
+                payload = json.loads(self.path.read_text(encoding="utf-8"))
+                if (not isinstance(payload, dict) or set(payload) != {"version", "values"}
+                    or type(payload["version"]) is not int or payload["version"] != 1
+                    or not isinstance(payload["values"], dict)
+                    or any(k not in PROFILE_SETTING_KEYS or type(v) is not int or not 0 <= v <= MAX_PREVIEW_CEILING
+                           for k,v in payload["values"].items())):
+                    raise ValueError("Invalid preset file")
+                self.values = payload["values"]
+            except (OSError, ValueError, UnicodeError):
+                self.valid = False
+                LOG.warning("Local preset settings cannot be read; presets blocked")
+
+    def save(self, values):
+        if not self.valid:
+            raise ValueError("Invalid preset file; inspect locally")
+        if any(k not in PROFILE_SETTING_KEYS or type(v) is not int or not 0 <= v <= MAX_PREVIEW_CEILING
+               for k,v in values.items()):
+            raise ValueError("Invalid preset setting")
+        if self.path is not None:
+            fd,temp = tempfile.mkstemp(prefix=".preset-",dir=self.path.parent)
+            try:
+                with os.fdopen(fd,"w",encoding="utf-8") as f:
+                    json.dump({"version":1,"values":values},f)
+                    f.write("\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp,self.path)
+                fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                self.valid = False
+                raise
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+        self.values = dict(values)
 
 
 class Marker:
@@ -405,7 +504,7 @@ class Marker:
 
 class Controller:
     """Serial owner only. No MQTT calls here; deadlines use the monotonic clock."""
-    def __init__(self, link, marker, enabled=False, clock=time.monotonic):
+    def __init__(self, link, marker, enabled=False, clock=time.monotonic, settings=None):
         self.link = link
         self.marker = marker
         self.enabled = enabled
@@ -419,6 +518,115 @@ class Controller:
         self.verified = False
         self.last_recovery = float("-inf")
         self.last_data = None
+        self.active_preset = None
+        self.last_result = "Geen opdracht"
+        self.profiles = None
+        self.profiles_at = float("-inf")
+        self.profiles_port = None
+        self.profiles_identity = None
+        self.profiles_captured_at = None
+        self.profiles_failed = False
+        self.profiles_retry_at = 0
+        self.settings = settings if settings is not None else PresetSettings()
+
+    def cache_profiles(self, values):
+        self.profiles = dict(values)
+        self.profiles_at = self.clock()
+        self.profiles_port = self.link.ser
+        self.profiles_identity = self.link.identity
+        self.profiles_captured_at = datetime.now(timezone.utc).isoformat()
+        self.profiles_failed = False
+        self.profiles_retry_at = 0
+
+    def forget_profiles(self):
+        self.profiles = None
+        self.profiles_port = None
+        self.profiles_identity = None
+        self.profiles_captured_at = None
+        self.profiles_at = float("-inf")
+
+    def profiles_known(self):
+        # A previous verified read is display-only, and never belongs to a
+        # different board once its identity is known.
+        return (self.profiles is not None and
+                (self.link.identity is None or self.link.identity == self.profiles_identity))
+
+    def profiles_fresh(self):
+        return (self.profiles_known() and not self.profiles_failed and
+                self.link.ser is not None and self.link.ser is self.profiles_port and
+                self.link.identity is not None and
+                self.clock() - self.profiles_at < PROFILE_MAX_AGE)
+
+    def profile_refresh_due(self):
+        # A reopened UART is due immediately, not at the old 15-min deadline.
+        # Failed reads back off independently of that connection's lifetime.
+        return (self.link.ser is not None and self.clock() >= self.profiles_retry_at
+                and (not self.profiles_fresh() or
+                     self.clock() - self.profiles_at >= PROFILE_REFRESH_INTERVAL))
+
+    def refresh_profiles(self, cancelled=lambda: False):
+        """Read-only idle diagnostics, independent of optional service inventory.
+
+        Never authorizes writes; a named start still performs its full fresh
+        preflight and matching profile reads.
+        """
+        def deferred():
+            return STOP.is_set() or cancelled()
+
+        if self.owned or deferred() or not self.profile_refresh_due():
+            return False
+        try:
+            if not self.link.compatible():
+                self.forget_profiles()
+                raise ValueError("Unsupported profile board")
+            if deferred():
+                return False
+            core = parse_diagnostic("CoreGetError", read_command(self.link.open(), "CoreGetError"))
+            if core.get("core_status") != "no_error":
+                raise ValueError("Profile core status not healthy")
+            if deferred():
+                return False
+            values = self.link.read_manual_profiles(cancelled=deferred)
+            if deferred():
+                return False
+            self.cache_profiles(values)
+            LOG.info("Read-only manual profile inventory verified (two matching reads)")
+            return True
+        except (OSError, ValueError, KeyError) as err:
+            if isinstance(err, InterruptedError) and deferred():
+                return False
+            self.profiles_failed = True
+            self.profiles_retry_at = self.clock() + PROFILE_RETRY_INTERVAL
+            self.link.close()
+            self.verified = False
+            LOG.warning("Manual profile inventory incomplete: %s%s; retry in %ds",
+                        type(err).__name__, safe_read_detail(err), PROFILE_RETRY_INTERVAL)
+            return False
+
+    def profile_state(self):
+        if self.profiles_known():
+            return dict(self.profiles)
+        return {key: None for _, key, _ in PROFILE_FIELDS.values()}
+
+    def profile_metadata(self):
+        if not self.profiles_known():
+            return {"profile_status": "Onbekend", "profile_captured_at": None}
+        return {"profile_status": "Actueel" if self.profiles_fresh() else "Verouderd",
+                "profile_captured_at": self.profiles_captured_at}
+
+    def configured_profiles(self):
+        actual = self.profile_state()
+        result = {}
+        for key, source in PROFILE_SETTING_KEYS.items():
+            value = self.settings.values.get(key, actual.get(source)) if self.settings.valid else None
+            # A saved override above a newly reduced cap will be refused;
+            # show unknown rather than implying the clipped setting was saved.
+            if (value is not None and self.maximum is not None and
+                    (key not in self.settings.values or value <= self.maximum)):
+                result["preset_" + key] = min(value, self.maximum)
+            else:
+                result["preset_" + key] = None
+        return result
 
     @property
     def owned(self):
@@ -436,6 +644,7 @@ class Controller:
         if not (self.enabled or self.owned):
             return
         if not self.link.compatible():
+            self.forget_profiles()
             self.status = "unsupported_hardware"
             return
         if self.enabled and not self.owned:
@@ -505,6 +714,7 @@ class Controller:
         self.deadline = None
         self.epoch = None
         self.last_recovery = self.clock()
+        self.active_preset = None
         if not self.owned:
             return True
         self.status = "recovering"
@@ -521,6 +731,7 @@ class Controller:
             if current not in (expected, 255):
                 self.marker.clear()
                 self.status = "external_override"
+                self.last_result = "Externe override: niet gewijzigd"
                 LOG.warning("External override observed; not changed")
                 return True
             # If a just-issued boost has not yet appeared, cancel it explicitly
@@ -549,12 +760,21 @@ class Controller:
             if self.enabled and self.maximum is None:
                 self.verified = False
             self.status = ("idle" if self.enabled else "disabled") if box["stat"].upper() == "AUTO" else "external_mode"
+            self.last_result = {
+                "boost timer ended": "Looptijd verstreken; override vrijgegeven",
+                "MQTT connection lost": "MQTT weggevallen; override vrijgegeven",
+                "external change or higher humidity demand": "Externe wijziging of vochtvraag; override vrijgegeven",
+                "AUTO requested": "AUTO hersteld",
+                "preset switch": "Vorige stand vrijgegeven",
+                "failed start": "Start niet bevestigd; override vrijgegeven",
+            }.get(reason, "Eigen override vrijgegeven")
             LOG.info("Owned override released (%s), box mode %s", reason, box["stat"])
             return True
         except Exception as err:
             self.link.close()
             self.verified = False
             self.status = "recovery_pending"
+            self.last_result = "Herstel niet bevestigd; controle nodig"
             LOG.error("AUTO recovery pending (%s): %s", reason, type(err).__name__)
             return False
 
@@ -572,7 +792,8 @@ class Controller:
                     self.status = "idle"
             return
         if (data["override_raw"] != self.percent or data["mode"] != "AUTO" or
-                data["countdown"] != 0 or data["humidity_request"] > self.percent):
+                data["countdown"] != 0 or data["humidity_request"] > self.percent or
+                data["target_percent"] > self.percent):
             self.restore("external change or higher humidity demand")
 
     def check_deadline(self, online, epoch):
@@ -587,27 +808,77 @@ class Controller:
             self.restore("boost timer ended")
 
     def command(self, name, payload, epoch, still_online):
-        # Explicit AUTO must be allowed to recover an owned override even if
-        # the previous serial read invalidated verification. restore() itself
-        # checks board identity and ownership before any write.
-        if name == "auto" and payload == "AUTO":
+        # AUTO is special: it can recover our own override before normal checks.
+        if (name, payload) in (("auto", "AUTO"), ("preset", "AUTO")):
             if self.owned:
                 self.restore("AUTO requested")
+            else:
+                self.last_result = "Geen eigen override; externe bediening ongemoeid"
             return
         if not self.enabled or not self.verified:
+            self.last_result = "Geweigerd: regeling niet vrijgegeven"
             return
-        if self.owned or self.status != "idle":
+        if not still_online() or STOP.is_set():
+            self.last_result = "Geweigerd: MQTT of service niet gereed"
             return
-        if name == "percent" and re.fullmatch(r"[0-9]{2}(?:\.0+)?", payload):
-            value = int(payload.split(".")[0])
-            if value in PERCENTAGES and self.maximum is not None and value <= self.maximum:
-                self.percent = value
-        elif name == "duration" and payload in {str(x) for x in DURATIONS}:
-            self.minutes = int(payload)
-        elif name == "start" and payload == "START":
-            if self.percent > 60 and self.minutes != 15:
-                LOG.warning("Boost refused: preview above 60%% is limited to 15 min")
+        # A genuinely different preset may release only our currently owned
+        # boost before a wholly new preflight. No extension/retrigger of the
+        # same preset or reuse of an unconfirmed release.
+        preset = payload if name == "preset" and payload in PRESETS[1:] else None
+        if self.owned:
+            if (preset and self.status == "boost" and self.deadline is not None and
+                    preset != self.active_preset):
+                if not self.restore("preset switch") or self.owned or self.status != "idle":
+                    return
+            else:
+                self.last_result = "Geweigerd: bestaande boost actief; eerst AUTO of andere stand"
                 return
+        if self.status != "idle":
+            self.last_result = "Geweigerd: externe of onzekere ventilatiestand"
+            return
+        if name in PROFILE_SETTING_KEYS:
+            if re.fullmatch(r"(?:[0-9]|[0-9]{2})(?:\.0+)?", payload):
+                value = int(payload.split(".")[0])
+                if self.maximum is not None and 0 <= value <= self.maximum:
+                    try:
+                        self.settings.save({**self.settings.values, name: value})
+                        self.last_result = "Lokale stand ingesteld; nog niet gestart"
+                    except (OSError,ValueError):
+                        self.last_result = "Lokale stand niet opgeslagen; controle nodig"
+                    return
+            self.last_result = "Geweigerd: stand buiten vrijgegeven bereik"
+            return
+        if name == "preset_defaults" and payload == "DEFAULTS":
+            try:
+                self.settings.save({})
+                self.last_result = "Lokale standinstellingen hersteld naar firmwarewaarden"
+            except (OSError,ValueError):
+                self.last_result = "Lokale standinstellingen niet hersteld"
+            return
+        if name == "percent" and re.fullmatch(r"(?:[0-9]|[0-9]{2})(?:\.0+)?", payload):
+            value = int(payload.split(".")[0])
+            if (value == 0 or value in PERCENTAGES) and self.maximum is not None and value <= self.maximum:
+                self.percent = value
+                self.last_result = "Percentage ingesteld; nog niet gestart"
+            else:
+                self.last_result = "Geweigerd: percentage buiten vrijgegeven bereik"
+            return
+        if name == "duration":
+            if payload in {str(x) for x in DURATIONS}:
+                self.minutes = int(payload)
+                self.last_result = "Looptijd ingesteld; nog niet gestart"
+            else:
+                self.last_result = "Geweigerd: ongeldige looptijd"
+            return
+        if (name == "start" and payload == "START") or preset:
+            preset = preset or "Boost"
+            if preset == "Boost" and self.percent == 0:
+                self.last_result = "0% betekent AUTO; geen nulventilatie"
+                return
+            if preset in PROFILE_KEYS and not self.settings.valid:
+                self.last_result = "Geweigerd: lokale standinstellingen niet leesbaar"
+                return
+            self.last_result = "Start niet bevestigd: voorcontrole niet afgerond"
             # A single bounded retry of the read-only preflight, not of a
             # start command. Recheck every condition on the reopened UART.
             started = self.clock()
@@ -625,21 +896,23 @@ class Controller:
                     data = self.link.measure()
                     self.last_data = data
                     if (data["mode"] != "AUTO" or data["countdown"] != 0 or
-                            data["override_raw"] != 255 or
-                            max(data["target_percent"], data["humidity_request"]) >= self.percent or
-                            not permitted()):
+                            data["override_raw"] != 255 or not permitted()):
+                        self.last_result = "Geweigerd: AUTO of verbinding niet bevestigd"
                         LOG.warning("Boost refused: baseline, demand or session changed")
                         return
                     stage = "board identity (SwVersion/BoardInfo)"
                     if not self.link.compatible():
+                        self.forget_profiles()
                         self.verified = False
                         self.status = "unsupported_hardware"
+                        self.last_result = "Geweigerd: onbekende print of firmware"
                         return
                     if not permitted():
                         return
                     stage = "CoreGetError"
                     core = parse_diagnostic("CoreGetError", read_command(self.link.open(), "CoreGetError"))
                     if core.get("core_status") != "no_error":
+                        self.last_result = "Geweigerd: Core-status niet gezond bevestigd"
                         LOG.warning("Boost refused: core status not healthy")
                         return
                     if not permitted():
@@ -648,23 +921,49 @@ class Controller:
                     previous = self.percent
                     self.maximum = None
                     self.refresh_limit()
-                    if previous > self.maximum:
-                        self.percent = self.maximum
+                    if not permitted():
+                        return
+                    if preset in PROFILE_KEYS:
+                        stage = "NodeConfigGet 1 (two fresh reads)"
+                        profiles = self.link.read_manual_profiles()
+                        self.cache_profiles(profiles)
+                        key = next(k for k,v in PROFILE_SETTING_KEYS.items() if v == PROFILE_KEYS[preset])
+                        # Default to actual firmware percentages. User settings
+                        # are local preferences; never write NodeConfigSet.
+                        if key in self.settings.values:
+                            requested = self.settings.values[key]
+                        else:
+                            requested = min(profiles[PROFILE_KEYS[preset]], self.maximum)
+                    else:
+                        requested = previous
+                    if requested > self.maximum:
+                        if preset == "Boost":
+                            self.percent = self.maximum
+                        self.last_result = "Geweigerd: actueel maximum lager dan instelling"
                         LOG.warning("Boost refused: requested level above current box limit")
+                        return
+                    if requested == 0:
+                        self.last_result = "0% betekent AUTO; geen nulventilatie"
+                        return
+                    if requested not in PERCENTAGES or max(data["target_percent"], data["humidity_request"]) >= requested:
+                        self.last_result = "Geweigerd: stand verhoogt actuele vraag niet; AUTO behouden"
+                        LOG.warning("Boost refused: baseline, demand or session changed")
                         return
                     if not permitted():
                         return
                     stage = "final Network"
                     box = self.link.box()
                     if (int(box["ovrl"]) != 255 or box["stat"].upper() != "AUTO" or
-                            int(box["cntdwn"]) != 0 or int(box["trgt"]) >= self.percent or
+                            int(box["cntdwn"]) != 0 or int(box["trgt"]) >= requested or
                             not permitted()):
+                        self.last_result = "Geweigerd: actuele vraag, stand of verbinding gewijzigd"
                         LOG.warning("Boost refused: final state or session changed")
                         return
                     break
                 except (OSError, ValueError, KeyError) as err:
                     # No owned marker and no write exist yet. Retrying this
                     # read-only sequence cannot activate or duplicate a boost.
+                    self.last_result = "Voorcontrole mislukt: automatische stand niet gewijzigd"
                     LOG.warning("Boost preflight %d/%d failed at %s: %s%s", attempt,
                                 START_PREFLIGHT_ATTEMPTS, stage, type(err).__name__, safe_read_detail(err))
                     self.link.close()
@@ -680,6 +979,7 @@ class Controller:
                         self.status = "checking"
                         return
                 except Exception as err:
+                    self.last_result = "Voorcontrole afgebroken; geen startopdracht verzonden"
                     LOG.warning("Boost preflight aborted at %s: %s", stage, type(err).__name__)
                     self.link.close()
                     self.verified = False
@@ -690,6 +990,7 @@ class Controller:
                 return
             self.verified = True
             self.status = "idle"
+            self.percent = requested
             LOG.info("Boost preflight verified: requested=%d%% maximum=%d%%; sending one start", self.percent, self.maximum)
             try:
                 stage = "ownership marker"
@@ -702,6 +1003,8 @@ class Controller:
                 box = self.confirm_start(self.percent, still_online)
                 self.last_data = dict(data, override_raw=int(box["ovrl"]))
                 self.status = "boost"
+                self.active_preset = preset
+                self.last_result = f"Bevestigd: {preset} {self.percent}% / {self.minutes} min"
                 LOG.info("Verified boost %d%%, %d min", self.percent, self.minutes)
                 if not still_online():
                     self.restore("MQTT changed during start")
@@ -714,12 +1017,17 @@ class Controller:
                     self.verified = False
                     self.maximum = None
                 self.link.close()
+            return
+        self.last_result = "Geweigerd: onbekende opdracht"
 
     def state(self):
         remaining = max(0, math.ceil(self.deadline - self.clock())) if self.deadline is not None else 0
         return {"boost_percent": self.percent, "boost_minutes": str(self.minutes),
                 "boost_seconds": remaining, "control_status": self.status,
-                "boost_maximum": self.maximum,
+                "boost_maximum": self.maximum, "last_result": self.last_result,
+                "preset": self.active_preset if self.status == "boost" and self.owned else
+                          ("AUTO" if self.status == "idle" and not self.owned else None),
+                **self.profile_state(), **self.profile_metadata(), **self.configured_profiles(),
                 "override_raw": self.last_data["override_raw"] if self.last_data else None}
 
 
@@ -742,15 +1050,25 @@ class Inbox:
             return self.online, self.epoch
 
     def receive(self, topic, payload, retained):
-        if retained or not topic.startswith(CONTROL_BASE + "/set/") or len(payload) > 16:
+        if retained or len(payload) > 16:
             return
-        name = topic.removeprefix(CONTROL_BASE + "/set/")
-        if name not in COMMANDS:
+        if topic.startswith(CONTROL_BASE + "/set/"):
+            name = topic.removeprefix(CONTROL_BASE + "/set/")
+            if name not in COMMANDS:
+                return
+        elif topic.startswith(SERVICE_BASE + "/proposal/set/"):
+            name = "service_" + topic.removeprefix(SERVICE_BASE + "/proposal/set/")
+            if name not in SERVICE_ACTIONS:
+                return
+        else:
             return
         try:
             value = payload.decode("ascii")
         except UnicodeError:
             return
+        # AUTO via either the button or selector supersedes queued starts.
+        if name == "preset" and value == "AUTO":
+            name = "auto"
         with self.lock:
             if not self.online:
                 return
@@ -784,17 +1102,29 @@ def control_payloads(maximum=60):
         return f"homeassistant/{domain}/duco_gateway/{key}/config", {
             **common, "name": name, "unique_id": "duco_gateway_" + key, **extra}
     yield entity("number", "boost_percent", "Boost ventilatiepercentage", **state,
-                 value_template="{{ value_json.boost_percent }}", min=20, max=maximum, step=1,
+                 value_template="{{ value_json.boost_percent }}", min=0, max=maximum, step=1,
                  unit_of_measurement="%", command_topic=CONTROL_BASE + "/set/percent",
                  optimistic=False, retain=False, qos=0, mode="slider")
     yield entity("select", "boost_minutes", "Boost duur", **state,
                  value_template="{{ value_json.boost_minutes }}", options=[str(x) for x in DURATIONS],
                  command_topic=CONTROL_BASE + "/set/duration", optimistic=False, retain=False, qos=0)
+    yield entity("select", "preset", "Ventilatiestand (override)", **state,
+                 value_template="{{ value_json.preset }}", options=list(PRESETS),
+                 command_topic=CONTROL_BASE + "/set/preset", optimistic=False, retain=False, qos=0)
+    for key,label in (("low","Laag"),("middle","Midden"),("high","Hoog")):
+        yield entity("number", "preset_" + key, "Stand " + label + " (lokaal)", **state,
+                     value_template="{{ value_json.preset_" + key + " }}",
+                     min=0, max=maximum, step=1, mode="slider", unit_of_measurement="%",
+                     command_topic=CONTROL_BASE + "/set/" + key, optimistic=False, retain=False, qos=0)
+    yield entity("button", "preset_defaults", "Herstel lokale standaardstanden",
+                 command_topic=CONTROL_BASE + "/set/preset_defaults", payload_press="DEFAULTS", retain=False, qos=0)
     yield entity("button", "boost_start", "Start ventilatieboost",
                  command_topic=CONTROL_BASE + "/set/start", payload_press="START", retain=False, qos=0)
     yield entity("button", "boost_auto", "Herstel AUTO",
                  command_topic=CONTROL_BASE + "/set/auto", payload_press="AUTO", retain=False, qos=0)
 
+
+SERVICE_CHILD = {"identifiers": ["duco_gateway_v1_service"], "name": "DucoBox Silent SERVICE"}
 
 def control_sensors():
     device = {"identifiers": ["duco_gateway_v1"], "name": "DucoBox Silent",
@@ -802,7 +1132,16 @@ def control_sensors():
     for key, name, unit in (("control_status", "Regelstatus", None),
                             ("boost_seconds", "Boost resterend", "s"),
                             ("override_raw", "Override ruwe waarde", None),
-                            ("boost_maximum", "Boost bovengrens", "%")):
+                            ("boost_maximum", "Boost bovengrens", "%"),
+                            ("last_result", "Laatste regelopdracht", None),
+                            ("manual_low", "Firmware laagstand", "%"),
+                            ("manual_middle", "Firmware middenstand", "%"),
+                            ("manual_high", "Firmware hoogstand", "%"),
+                            ("manual_timeout", "Firmware handmatige looptijd", "min"),
+                            ("auto_min", "Firmware AUTO minimum", "%"),
+                            ("auto_max", "Firmware AUTO maximum", "%"),
+                            ("profile_status", "Firmware standen uitleesstatus", None),
+                            ("profile_captured_at", "Firmware standen laatst bevestigd", None)):
         p = {"device": device, "unique_id": "duco_gateway_" + key, "name": name,
              "state_topic": CONTROL_BASE + "/state", "availability_topic": BASE + "/availability",
              "value_template": "{{ value_json." + key + " }}", "expire_after": 120}
@@ -810,6 +1149,10 @@ def control_sensors():
             p["unit_of_measurement"] = unit
             if unit == "s":
                 p["device_class"] = "duration"
+        if key == "profile_captured_at":
+            p["device_class"] = "timestamp"
+        if key in {v[1] for v in PROFILE_FIELDS.values()} | {"profile_captured_at", "profile_status"}:
+            p.update(device=service_device(), entity_category="diagnostic")
         yield f"homeassistant/sensor/duco_gateway/{key}/config", p
 
 
@@ -902,17 +1245,120 @@ def save_service_snapshot(groups, directory=SERVICE_PATH):
         os.unlink(temp)
     return payload["captured_at"]
 
+SERVICE_FIELDS = (
+    ("max_high_level", "Service maximumstand", "%"),
+    ("max_fan_output", "Service maximale ventilatoruitgang", "%"),
+    ("min_fan_speed_setting", "Service minimumtoerental instelling", "rpm"),
+    ("auto_calibration", "Service automatische kalibratie", None),
+    ("humidity_setpoint", "Service vochtsetpoint", "%"),
+    ("humidity_hysteresis", "Service vochthysterese", "%"),
+    ("humidity_delta_active", "Service vochtstijgingsdetectie", None),
+    ("co2_setpoint", "Service CO2 setpoint", "ppm"),
+    ("co2_hysteresis", "Service CO2 hysterese", "ppm"),
+    ("parameter_count", "Service parameters gelezen", None),
+    ("captured_at", "Service uitlezing UTC", None),
+    ("backup_at", "Service back-up UTC", None),
+    ("inventory_status", "Service uitleesstatus", None),
+    ("inventory_age", "Service ouderdom uitlezing", "s"),
+)
+SERVICE_SETPOINTS = {
+    # Conservative commissioning policy, NOT claimed manufacturer ranges.
+    # field: (firmware index, label, display min, max, step, raw factor, max change)
+    "humidity": (0, "HUM SETPOINT", 50, 80, 1, 100, 10),
+    "co2": (14, "CO2 SETPOINT", 600, 1000, 50, 1, 200),
+}
+SERVICE_ACTIONS = {"service_humidity", "service_co2", "service_cancel"}
+SERVICE_PROPOSAL_PATH = Path("/var/lib/duco-gateway/service-proposal.json")
+SERVICE_PENDING = Path("/var/lib/duco-gateway/commissioning/pending.json")
+SERVICE_PROPOSAL_MAX_AGE = 1800
+
+def inventory_digest(groups):
+    return hashlib.sha256(json.dumps(groups, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+def service_raw_value(key, text):
+    if key not in SERVICE_SETPOINTS or not isinstance(text, str) or not re.fullmatch(r"[0-9]{1,4}(?:\.0{1,3})?", text):
+        raise ValueError("Invalid service proposal")
+    _, _, lo, hi, step, factor, _ = SERVICE_SETPOINTS[key]
+    val = int(text.split(".")[0])
+    if not lo <= val <= hi or (val-lo) % step:
+        raise ValueError("Outside commissioning policy")
+    return val * factor
+
+def validate_proposal(proposal, now=None):
+    if (not isinstance(proposal, dict) or set(proposal) != {"version", "key", "target", "identity", "baseline", "created_at"}
+        or type(proposal["version"]) is not int or proposal["version"] != 1
+        or proposal["key"] not in SERVICE_SETPOINTS or type(proposal["target"]) is not int
+        or any(not isinstance(proposal[k], str) or not re.fullmatch(r"[a-f0-9]{64}", proposal[k]) for k in ("identity", "baseline"))):
+        raise ValueError("Invalid proposal file")
+    _, _, _, _, _, factor, _ = SERVICE_SETPOINTS[proposal["key"]]
+    if proposal["target"] % factor or service_raw_value(proposal["key"], str(proposal["target"]//factor)) != proposal["target"]:
+        raise ValueError("Invalid target")
+    try:
+        captured = datetime.fromisoformat(proposal["created_at"])
+        age = ((now or datetime.now(timezone.utc)) - captured).total_seconds()
+    except (ValueError, TypeError):
+        raise ValueError("Invalid proposal timestamp") from None
+    if not 0 <= age <= SERVICE_PROPOSAL_MAX_AGE:
+        raise ValueError("Proposal expired")
+    return proposal
+
+def read_service_proposal(path=SERVICE_PROPOSAL_PATH):
+    path = Path(path)
+    if path.is_symlink() or path.stat().st_mode & 0o077:
+        raise ValueError("Proposal file not private")
+    return validate_proposal(json.loads(path.read_text(encoding="utf-8")))
+
+def save_service_proposal(path, payload):
+    path = Path(path)
+    validate_proposal(payload)
+    fd, tmp = tempfile.mkstemp(prefix=".proposal-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(payload, file, sort_keys=True)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(tmp, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
 class ServiceInventory:
-    """One read-only group per idle measurement; no extra UART owner or writes."""
+    """One read-only group per eligible measurement; previous values are display-only."""
     def __init__(self, path=SERVICE_PATH, clock=time.monotonic):
         self.path, self.clock = path, clock
         self.groups = {}
         self.snapshot = None
         self.next_read = 0
         self.captured = float("-inf")
+        self.captured_identity = None
+        self.captured_port = None
+        self.baseline = None
+        self.stale = False
+        self.error = False
+        self.collecting_port = None
 
     def abort(self):
         self.groups = {}
+        self.collecting_port = None
+
+    def invalidate(self):
+        self.abort()
+        self.stale = True
+        # A new serial connection must read again without the old 15-min wait.
+        if not self.error:
+            self.next_read = 0
+
+    def reconcile_identity(self, identity):
+        if (self.captured_identity is not None and identity is not None
+                and self.captured_identity != identity):
+            self.invalidate()
+            self.snapshot = self.baseline = self.captured_identity = self.captured_port = None
 
     def step(self, link, data, diag, busy):
         if (busy or STOP.is_set() or not data or data["mode"] != "AUTO"
@@ -924,54 +1370,80 @@ class ServiceInventory:
             return
         if self.clock() < self.next_read:
             return
+        if self.groups and self.collecting_port is not link.ser:
+            self.invalidate()
         command = SERVICE_COMMANDS[len(self.groups)]
         try:
-            self.groups[command] = parse_service_parameters(command, read_command(link.open(), command))
+            port = link.open()
+            if not self.groups:
+                self.collecting_port = link.ser
+            self.groups[command] = parse_service_parameters(command, read_command(port, command))
             if len(self.groups) == len(SERVICE_COMMANDS):
                 archived = save_service_snapshot(self.groups, self.path)
+                sensor = self.groups["SensorCtrlParaGet"]
+                fan = self.groups["FanParaGet"]
                 self.snapshot = {
                     "captured_at": datetime.now(timezone.utc).isoformat(),
                     "backup_at": archived,
-                    "max_high_level": self.groups["FanParaGet"]["MAX HIGH LEVEL"],
-                    "max_fan_output": self.groups["FanParaGet"]["MAX FAN OUT"],
-                    "min_fan_speed_setting": self.groups["FanParaGet"]["MIN FAN SPEED"],
-                    "auto_calibration": self.groups["FanParaGet"]["AUTO CALIB"],
-                    "humidity_setpoint": self.groups["SensorCtrlParaGet"]["HUM SETPOINT"] / 100,
-                    "co2_setpoint": self.groups["SensorCtrlParaGet"]["CO2 SETPOINT"],
+                    "max_high_level": fan["MAX HIGH LEVEL"],
+                    "max_fan_output": fan["MAX FAN OUT"],
+                    "min_fan_speed_setting": fan["MIN FAN SPEED"],
+                    "auto_calibration": fan["AUTO CALIB"],
+                    "humidity_setpoint": sensor["HUM SETPOINT"] / 100,
+                    "humidity_hysteresis": sensor["HUM HYSTERESIS"] / 100,
+                    "humidity_delta_active": sensor["HUM DELTA ACTIVE"],
+                    "co2_setpoint": sensor["CO2 SETPOINT"],
+                    "co2_hysteresis": sensor["CO2 HYSTERESIS"],
                     "parameter_count": sum(map(len, self.groups.values())),
                 }
+                self.baseline = inventory_digest(self.groups)
                 self.captured = self.clock()
+                self.captured_identity, self.captured_port = link.identity, link.ser
                 self.next_read = self.captured + SERVICE_INTERVAL
+                self.stale = self.error = False
                 self.abort()
                 LOG.info("Read-only service inventory archived; 45 parameters")
         except (OSError, ValueError, KeyError) as err:
             self.abort()
-            self.snapshot = None
+            self.stale = self.error = True
             self.next_read = self.clock() + 120
             link.close()
             LOG.warning("Read-only service inventory incomplete: %s (%s)%s", command, type(err).__name__, safe_read_detail(err))
 
     def state(self):
-        if self.snapshot and self.clock() - self.captured <= SERVICE_MAX_AGE:
+        if self.snapshot and not self.stale and self.clock() - self.captured <= SERVICE_MAX_AGE:
             return dict(self.snapshot)
         return None
 
+    def display_state(self):
+        result = {key: None for key, _, _ in SERVICE_FIELDS}
+        if self.snapshot:
+            result.update(self.snapshot, inventory_age=max(0, int(self.clock()-self.captured)))
+            result["inventory_status"] = ("Verouderd; hercontrole nodig" if self.state() is None
+                                          else "Nieuwe uitlezing bezig" if self.groups else "Actueel")
+            if self.error:
+                result["inventory_status"] = "Laatste uitlezing mislukt; vorige waarden"
+        else:
+            result["inventory_status"] = ("Uitlezing mislukt; nieuwe poging volgt" if self.error else
+                                          "Uitlezing bezig" if self.groups else "Wacht op eerste veilige uitlezing")
+        return result
+
+    def proposal_ready(self, link):
+        identity = self.captured_identity
+        return (self.state() is not None and isinstance(identity, str)
+                and re.fullmatch(r"[a-f0-9]{64}", identity) is not None
+                and link.identity == identity and link.ser is not None
+                and self.captured_port is link.ser and not self.groups and not self.error)
+
+def service_device():
+    return {"identifiers": ["duco_gateway_v1"], "name": "DucoBox Silent",
+            "manufacturer": "DUCO", "model": "USB serial MQTT gateway", "sw_version": VERSION,
+            "child_device": SERVICE_CHILD}
+
 def service_payloads():
-    device = {"identifiers": ["duco_gateway_v1"], "name": "DucoBox Silent",
-              "manufacturer": "DUCO", "model": "USB serial MQTT gateway", "sw_version": VERSION}
-    fields = (
-        ("max_high_level", "Service maximumstand", "%"),
-        ("max_fan_output", "Service maximale ventilatoruitgang", "%"),
-        ("min_fan_speed_setting", "Service minimumtoerental instelling", "rpm"),
-        ("auto_calibration", "Service automatische kalibratie", None),
-        ("humidity_setpoint", "Service vochtsetpoint", "%"),
-        ("co2_setpoint", "Service CO2 setpoint", "ppm"),
-        ("parameter_count", "Service parameters gelezen", None),
-        ("captured_at", "Service uitlezing UTC", None),
-        ("backup_at", "Service back-up UTC", None),
-    )
-    for key, name, unit in fields:
-        p = {"device": device, "unique_id": "duco_gateway_service_" + key, "name": name,
+    for key, name, unit in SERVICE_FIELDS:
+        p = {"device": service_device(),
+             "unique_id": "duco_gateway_service_" + key, "name": name,
              "state_topic": SERVICE_BASE + "/state", "availability_topic": BASE + "/availability",
              "value_template": "{{ value_json." + key + " }}", "expire_after": 120,
              "entity_category": "diagnostic"}
@@ -979,7 +1451,95 @@ def service_payloads():
             p["unit_of_measurement"] = unit
         if key in ("captured_at", "backup_at"):
             p["device_class"] = "timestamp"
+        if key == "inventory_age":
+            p["device_class"] = "duration"
         yield f"homeassistant/sensor/duco_gateway/service_{key}/config", p
+
+class ServiceProposal:
+    """MQTT edits create a private proposal only. This class has no serial-write path."""
+    def __init__(self, path=SERVICE_PROPOSAL_PATH, pending=SERVICE_PENDING):
+        self.path, self.pending = Path(path), Path(pending)
+        self.message = "Geen voorstel"
+    def available(self, inventory, link, owned):
+        return not (owned or self.pending.exists()) and inventory.proposal_ready(link)
+    def command(self, name, value, inventory, link, owned, permitted=lambda: True):
+        try:
+            if not permitted() or self.pending.exists():
+                raise ValueError("Herstel vereist of verbinding gewijzigd")
+            if name == "service_cancel" and value == "CANCEL":
+                self.path.unlink(missing_ok=True)
+                self.message = "Voorstel gewist; geen DUCO-wijziging"
+                return
+            if name not in ("service_humidity", "service_co2") or not self.available(inventory, link, owned):
+                raise ValueError("Geen actuele serviceuitlezing; probeer later")
+            key = name.removeprefix("service_")
+            target = service_raw_value(key, value)
+            _, _, _, _, _, factor, delta = SERVICE_SETPOINTS[key]
+            current = inventory.snapshot[("humidity_setpoint" if key == "humidity" else "co2_setpoint")]
+            if abs(target/factor-current) > delta:
+                raise ValueError("Wijziging te groot voor een stap")
+            if self.path.exists():
+                old = read_service_proposal(self.path)
+                if old["key"] != key:
+                    raise ValueError("Eerst ander voorstel toepassen of wissen")
+            if target == current*factor:
+                self.path.unlink(missing_ok=True)
+                self.message = "Geen wijziging nodig"
+                return
+            save_service_proposal(self.path, {"version":1,"key":key,"target":target,
+                "identity":inventory.captured_identity,"baseline":inventory.baseline,
+                "created_at":datetime.now(timezone.utc).isoformat()})
+            self.message = "Voorstel opgeslagen; lokaal bevestigen met commission.sh --apply-proposal"
+            LOG.info("Service proposal staged: %s; no firmware write", key)
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            # Never log incoming payloads, paths or private board identity.
+            self.message = "Voorstel geweigerd; controleer actuele waarden, bestaande voorstellen en grenzen"
+            LOG.warning("Service proposal rejected: %s", type(err).__name__)
+    def state(self, inventory):
+        snap = inventory.snapshot or {}
+        result = {"humidity":snap.get("humidity_setpoint"), "co2":snap.get("co2_setpoint"),
+                  "status":self.message}
+        if self.pending.exists():
+            result["status"] = "Serviceherstel nodig; lokaal inspecteren"
+        elif self.path.exists():
+            try:
+                proposal = read_service_proposal(self.path)
+                key = proposal["key"]
+                result[key] = proposal["target"]/SERVICE_SETPOINTS[key][5]
+                if (inventory.baseline is not None and inventory.baseline != proposal["baseline"]
+                    or inventory.captured_identity is not None and inventory.captured_identity != proposal["identity"]):
+                    result["status"] = "Voorstel verouderd door configuratiewijziging; wissen"
+                else:
+                    result["status"] = "Voorstel wacht op lokale bevestiging" + ("; " + self.message if self.message.startswith("Voorstel geweigerd") else "")
+            except (OSError, ValueError, KeyError, TypeError):
+                result["status"] = "Voorstel verlopen of ongeldig; wissen"
+        elif self.message.startswith("Voorstel opgeslagen"):
+            result["status"] = "Geen voorstel"
+        return result
+
+def service_proposal_payloads():
+    common = {"device":service_device(), "entity_category":"config",
+              "availability_mode":"all",
+              "availability":[{"topic":BASE+"/availability"},
+                              {"topic":SERVICE_BASE+"/proposal/availability"}]}
+    for key, label, unit in (("humidity","Vochtsetpoint voorstel","%"),("co2","CO2 setpoint voorstel","ppm")):
+        _, _, lo, hi, step, _, _ = SERVICE_SETPOINTS[key]
+        yield f"homeassistant/number/duco_gateway/service_proposal_{key}/config", {
+            **common, "name":label, "unique_id":"duco_gateway_service_proposal_"+key,
+            "state_topic":SERVICE_BASE+"/proposal/state","value_template":"{{ value_json."+key+" }}",
+            "command_topic":SERVICE_BASE+"/proposal/set/"+key,"min":lo,"max":hi,"step":step,
+            "unit_of_measurement":unit,"mode":"box","optimistic":False,"retain":False,"qos":0}
+    # Cancel remains available during stale inventory, never changes firmware.
+    yield "homeassistant/button/duco_gateway/service_proposal_cancel/config", {
+        "device":service_device(),"entity_category":"config",
+        "name":"Wis SERVICE voorstel","unique_id":"duco_gateway_service_proposal_cancel",
+        "availability_topic":BASE+"/availability","command_topic":SERVICE_BASE+"/proposal/set/cancel",
+        "payload_press":"CANCEL","retain":False,"qos":0}
+    yield "homeassistant/sensor/duco_gateway/service_proposal_status/config", {
+        "device":service_device(),"entity_category":"diagnostic",
+        "name":"SERVICE wijzigingsstatus","unique_id":"duco_gateway_service_proposal_status",
+        "availability_topic":BASE+"/availability","state_topic":SERVICE_BASE+"/proposal/state",
+        "value_template":"{{ value_json.status }}","expire_after":120}
 
 
 def parse_control_flag(raw):
@@ -1011,8 +1571,9 @@ def run(cfg):
             enabled = False
             LOG.warning("Control opt-in invalid; monitoring and recovery only")
     link = SerialLink(cfg["serial"], ceiling=ceiling)
-    control = Controller(link, Marker(), enabled)
+    control = Controller(link, Marker(), enabled, settings=PresetSettings(PROFILE_SETTINGS_PATH))
     inventory = ServiceInventory()
+    proposals = ServiceProposal()
     # Try recovery even if initializing MQTT fails (e.g. invalid broker config).
     control.check_deadline(False, 0)
     client = make_client("duco-gateway-v1")
@@ -1026,6 +1587,7 @@ def run(cfg):
             need_discovery.set()
             if enabled:
                 c.subscribe(CONTROL_BASE + "/set/+", qos=0)
+            c.subscribe(SERVICE_BASE + "/proposal/set/+", qos=0)
             LOG.info("MQTT verbonden")
         else:
             LOG.warning("MQTT verbinding geweigerd: %s", reason)
@@ -1093,8 +1655,8 @@ def run(cfg):
                     try:
                         publish(BASE + "/availability", "offline", True)
                         publish(CONTROL_BASE + "/availability", "offline", True)
-                        for topic, config in (*discovery_payloads(), *diagnostic_payloads(), *control_sensors(), *control_payloads(control.maximum or 60), *service_payloads()):
-                            is_control = config.get("command_topic") is not None
+                        for topic, config in (*discovery_payloads(), *diagnostic_payloads(), *control_sensors(), *control_payloads(control.maximum or 60), *service_payloads(), *service_proposal_payloads()):
+                            is_control = (config.get("command_topic") or "").startswith(CONTROL_BASE + "/set/")
                             publish(topic, json.dumps(config, ensure_ascii=False) if enabled or not is_control else "", True)
                     except Exception:
                         need_discovery.set()
@@ -1115,7 +1677,7 @@ def run(cfg):
                         next_measure = time.monotonic() + (5 if control.owned else (1 if was_owned else 25))
                     except Exception as err:
                         data = None
-                        inventory.abort()
+                        inventory.invalidate()
                         announced = False
                         if control.owned:
                             control.restore("serial read failed")
@@ -1136,20 +1698,19 @@ def run(cfg):
                         payload.update(serial_retries=link.retries, failed_cycles=link.failed_cycles)
                         publish(BASE + "/diagnostics", json.dumps(payload, ensure_ascii=False))
                         if diag_port is not link.ser or link.ser is None:
-                            inventory.abort()
-                            inventory.snapshot = None
+                            inventory.invalidate()
                             if diag_port is not None:
                                 # Identity from a previous serial connection cannot
                                 # authorize the next inventory; schedule one recheck.
                                 next_diag = 0
                                 diag_port = None
-                        service_state = inventory.state()
-                        if service_state is not None:
-                            publish(SERVICE_BASE + "/state", json.dumps(service_state))
+                        inventory.reconcile_identity(link.identity)
+                        publish(SERVICE_BASE + "/state", json.dumps(inventory.display_state()))
                         # One bounded read using only fresh idle data; never while
                         # a gateway-owned boost or queued control request exists.
                         inventory.step(link, data, diag if diag_port is link.ser else {},
-                                       control.owned or was_owned or bool(inbox.items))
+                                       control.owned or was_owned or bool(inbox.items)
+                                       or control.profile_refresh_due())
                         if link.ser is None:
                             control.verified = False
                             next_verify = 0
@@ -1160,14 +1721,19 @@ def run(cfg):
                     name, value, generation, arrived = item
                     def same_session():
                         return (inbox.session() == (True, generation) and not STOP.is_set()
-                                and (name != "start" or not inbox.cancel_pending(generation)))
+                                and (name not in ("start", "preset") or not inbox.cancel_pending(generation)))
                     if (same_session() and time.monotonic() - arrived < 15 and
                             ((name == "auto" and value == "AUTO" and control.owned) or
                              (announced and data is not None and not need_discovery.is_set()))):
-                        control.command(name, value, generation, same_session)
-                        if name in ("start", "auto"):
+                        if name in SERVICE_ACTIONS:
+                            proposals.command(name, value, inventory, link, control.owned, same_session)
+                        elif enabled or (name == "auto" and control.owned):
+                            control.command(name, value, generation, same_session)
+                        if name in ("start", "auto", "preset"):
                             inventory.abort()
                             next_measure = 0
+                    elif name in ("start", "preset"):
+                        control.last_result = "Niet uitgevoerd: opdracht verouderd of verbinding niet gereed"
 
                 control.check_deadline(*inbox.session())
                 if online and not need_discovery.is_set():
@@ -1178,13 +1744,32 @@ def run(cfg):
                     # State updates on demand / active timer, with no broker queue.
                     if item or now >= next_control_state:
                         publish(CONTROL_BASE + "/state", json.dumps(control.state()))
+                        publish(SERVICE_BASE + "/proposal/state", json.dumps(proposals.state(inventory)))
+                        publish(SERVICE_BASE + "/proposal/availability",
+                                "online" if proposals.available(inventory, link, control.owned) and announced else "offline")
                         next_control_state = now + (5 if control.owned else 25)
-                if not control.owned and online and now >= next_diag and not inbox.items:
+                # Prioritize the six profile fields over optional diagnostics.
+                # A useful serial reconnect is due immediately; optional Help
+                # or service inventory failures cannot hold it for 15 minutes.
+                profile_attempted = False
+                if (not control.owned and online and not inbox.items and
+                        control.profile_refresh_due() and data is not None and
+                        data["mode"] == "AUTO" and data["override_raw"] == 255 and
+                        data["countdown"] == 0):
+                    profile_attempted = True
+                    control.refresh_profiles(cancelled=lambda: bool(inbox.items))
+                    next_control_state = 0
+                    if link.ser is None:
+                        next_verify = 0
+                        next_measure = 0
+                if (not profile_attempted and not control.owned and online and now >= next_diag
+                        and not inbox.items and link.ser is not None):
                     diag = link.diagnostics(cancelled=lambda: bool(inbox.items))
                     diag_port = link.ser
                     if link.ser is None:
                         control.verified = False
                         next_verify = 0
+                        next_measure = 0
                     next_diag = time.monotonic() + (DIAGNOSTIC_INTERVAL if len(diag) == 4 else 120)
             except Exception as err:
                 LOG.warning("Gateway cycle: %s", type(err).__name__)

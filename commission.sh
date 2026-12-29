@@ -6,8 +6,8 @@ DIR=/opt/duco-gateway
 SERVICE=duco-gateway.service
 SRC=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 [[ $(id -u) != 0 ]] || { echo "Run as regular service account."; exit 1; }
-[[ ( $# == 1 && ( $1 == --inspect || $1 == --restore || $1 == --finish || $1 == --accept ) ) || ( $# == 2 && $1 == --set && $2 =~ ^[0-9]+$ ) ]] || {
-    echo "Usage: bash commission.sh --inspect|--set PERCENT|--restore|--finish|--accept"; exit 1; }
+[[ ( $# == 1 && ( $1 == --inspect || $1 == --restore || $1 == --finish || $1 == --accept-baseline || $1 == --accept || $1 == --apply-proposal ) ) || ( $# == 2 && $1 == --set && $2 =~ ^[0-9]+$ ) ]] || {
+    echo "Usage: bash commission.sh --inspect|--set PERCENT|--restore|--finish|--accept-baseline|--accept|--apply-proposal"; exit 1; }
 sudo -v
 [[ $(systemctl show -p User --value "$SERVICE") == "$(id -un)" ]] || { echo "STOP: account mismatch."; exit 1; }
 cmp -s "$SRC/gateway.py" "$DIR/gateway.py" || { echo "STOP: installed gateway does not match this release."; exit 1; }

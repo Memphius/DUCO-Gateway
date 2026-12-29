@@ -19,6 +19,46 @@ FAN = "FanParaGet"
 LIMIT = "MAX HIGH LEVEL"
 MAX_COMMISSION_LIMIT = 98
 SERVICE = "duco-gateway.service"
+SENSOR = "SensorCtrlParaGet"
+
+def journal_key(journal):
+    return "fan" if journal["schema"] == 1 else journal["key"]
+
+def group_field(key):
+    return (FAN, LIMIT) if key == "fan" else (SENSOR, gw.SERVICE_SETPOINTS[key][1])
+
+def with_setting(groups, key, value):
+    out = copy.deepcopy(groups)
+    group, label = group_field(key)
+    out[group][label] = value
+    return out
+
+def setting_value(groups, key):
+    group, label = group_field(key)
+    return groups[group][label]
+
+def service_target_text(key, value):
+    return str(value) if key == "fan" else str(value // gw.SERVICE_SETPOINTS[key][5])
+
+def setting_command(key, value):
+    if key == "fan":
+        require(type(value) is int and 1 <= value <= MAX_COMMISSION_LIMIT, "Invalid fan target")
+        return f"FanParaSet 1 {value}"
+    index, _, _, _, _, factor, _ = gw.SERVICE_SETPOINTS[key]
+    # Restore may require the actual original value, including fractional RH.
+    # Absolute raw bounds also constrain backups. A new target uses narrower policy.
+    require(type(value) is int and (0 <= value <= 10000 if key == "humidity" else 300 <= value <= 2000),
+            "Original service value outside supported recovery bounds")
+    return f"SensorCtrlParaSet {index} {value}"
+
+def validate_sensor_change(key, original, target):
+    require(key in gw.SERVICE_SETPOINTS and type(original) is int and type(target) is int,
+            "Unsupported service setting")
+    _, _, _, _, _, factor, delta = gw.SERVICE_SETPOINTS[key]
+    setting_command(key, original)
+    require(target % factor == 0 and
+            gw.service_raw_value(key, str(target//factor)) == target and
+            0 < abs(target-original) <= delta*factor, "Service proposal outside supported incremental policy")
 
 def require(condition, message):
     if not condition:
@@ -100,11 +140,62 @@ def stable_groups(link):
     require(a == b, "Two inventories differ; no reliable readback")
     return a
 
+# Exact, observed DATAMNGR layout of Silent 14033.5.4.0, BMB-BASIC 2V3.
+# DataSave is global, not an indexed SNSR CTRL save. These checks are a
+# compatibility gate, not a byte-for-byte backup of all nonvolatile data.
+DATA_LAYOUT = (
+    (0, "BOARD", 0, 12, 4, "no"),
+    (1, "RF DLL", 12, 55, 2, "yes"),
+    (2, "RF NL", 2, 76, 1, "no"),
+    (3, "SNSR CTRL", 9, 44, 5, "yes"),
+    (4, "VENTCTRL", 41, 168, 5, "yes"),
+    (5, "DEVPARA", 43, 324, 5, "no"),
+    (6, "FAN CALIB", 42, 20, 1, "yes"),
+    (7, "FAN CTRL", 44, 10, 5, "yes"),
+)
+
+def parse_storage_info(raw):
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    require(len(lines) == 13 and lines[0].lower() == "datainfo" and
+            lines[1] == "[DATAMNGR] INFO (sw14033 - v1 - OK)" and
+            [v.strip() for v in lines[2].split("|")] ==
+            ["idx", "name", "mid", "size", "ver", "l2d", "state"] and
+            lines[-2] == "Use: 8/8" and lines[-1] == ">",
+            "Unsupported or incomplete DATAMNGR layout")
+    rows = []
+    for line in lines[3:-2]:
+        fields = [v.strip() for v in line.split("|")]
+        require(len(fields) == 7 and fields[-1] == "OK" and
+                all(re.fullmatch(r"[0-9]+", fields[i]) for i in (0, 2, 3, 4)),
+                "DATAMNGR module not healthy")
+        rows.append((int(fields[0]), fields[1], int(fields[2]), int(fields[3]),
+                     int(fields[4]), fields[5]))
+    require(tuple(rows) == DATA_LAYOUT, "DATAMNGR layout differs from verified board")
+
+def check_storage(link):
+    # This read is deliberately local-only, never a gateway/MQTT command.
+    for attempt in range(3):
+        try:
+            raw = gw.exchange(link.open(), "DataInfo")
+        except (OSError, ValueError):
+            link.close()
+            if attempt == 2:
+                raise RuntimeError("DataInfo: unreliable read") from None
+            gw.STOP.wait(1)
+            continue
+        parse_storage_info(raw)
+        print("DataInfo: 8/8 expected modules OK; SNSR CTRL present")
+        return
+
 def done_reply(link, command):
-    # No generic user-entered serial commands. Caller selects one of two
-    # fixed forms. Never retry a write if its reply was lost.
+    # No generic user-entered serial commands. Caller selects a narrow
+    # allowlisted form. Never retry a write if its reply was lost.
+    sensor_write = re.fullmatch(r"SensorCtrlParaSet (0|14) (0|[1-9][0-9]{0,4})", command)
+    sensor_ok = (sensor_write and
+                 (int(sensor_write[2]) <= 10000 if sensor_write[1] == "0"
+                  else 300 <= int(sensor_write[2]) <= 2000))
     require(re.fullmatch(r"FanParaSet 1 (?:[1-8][0-9]|9[0-8]|[1-9])", command)
-            or command == "NodeSaveData 1", "Write outside commissioning allowlist")
+            or sensor_ok or command in ("NodeSaveData 1", "DataSave"), "Write outside commissioning allowlist")
     # Slow pacing and longer response window only for service writes.
     # No resend: even an unacknowledged command may have changed the hardware.
     print(f"Sending {command} once", flush=True)
@@ -116,28 +207,34 @@ def done_reply(link, command):
             if line.strip().lower() not in ("", ">", command.lower())]
     # Known asynchronous save log is allowed only alongside explicit Done,
     # never as a replacement for the exact command echo / acknowledgement.
-    if command == "NodeSaveData 1":
+    if command in ("NodeSaveData 1", "DataSave"):
         body = [line for line in body
                 if not re.fullmatch(r"\[datamngr\] save - crc 0x[0-9a-f]{1,8}", line)]
     require(body == ["done"], f"{command}: acknowledgement uncertain; inspect before recovery")
     print(f"{command}: acknowledged", flush=True)
 
-def write_verify(link, current, expected, before_save):
-    target = expected[FAN][LIMIT]
-    require(with_limit(current, target) == expected, "Other settings differ")
+def write_verify(link, current, expected, before_save, key="fan"):
+    target = setting_value(expected, key)
+    require(with_setting(current, key, target) == expected, "Other settings differ")
     check_idle(link)
+    if key != "fan":
+        check_storage(link)
     if current != expected:
         try:
-            done_reply(link, f"FanParaSet 1 {target}")
+            done_reply(link, setting_command(key, target))
         except (RuntimeError, OSError, ValueError):
             print("Write acknowledgement uncertain. No resend or save. Run --inspect; use --finish only if TARGET MATCH.")
             raise
     require(stable_groups(link) == expected, "Unexpected readback: no explicit save")
     check_idle(link)
+    if key != "fan":
+        check_storage(link)
     before_save()
-    done_reply(link, "NodeSaveData 1")
+    done_reply(link, "NodeSaveData 1" if key == "fan" else "DataSave")
     require(stable_groups(link) == expected, "Post-save readback differs")
     check_idle(link)
+    if key != "fan":
+        check_storage(link)
 
 def history(directory):
     return sorted(directory.glob("transaction-*.json"))
@@ -151,15 +248,20 @@ def archive(directory, journal, result, after):
     return name
 
 def validate_journal(journal, identity):
-    require(journal["schema"] == 1 and journal["identity"] == identity,
+    require(journal["schema"] in (1, 2) and journal["identity"] == identity,
             "Journal version or physical board mismatch")
     validate_groups(journal["before"])
-    original = journal["before"][FAN][LIMIT]
+    key = journal_key(journal)
     target = journal["target"]
-    require(type(target) is int and 1 <= original < target <= MAX_COMMISSION_LIMIT and target - original <= 10,
-            "Invalid saved target")
+    if journal["schema"] == 1:
+        original = journal["before"][FAN][LIMIT]
+        require(type(target) is int and 1 <= original < target <= MAX_COMMISSION_LIMIT and target - original <= 10,
+                "Invalid saved target")
+    else:
+        require(key in gw.SERVICE_SETPOINTS, "Unknown service setting")
+        validate_sensor_change(key, setting_value(journal["before"], key), target)
 
-def run(link, directory, action, target=None, confirm=input):
+def run(link, directory, action, target=None, confirm=input, proposal_path=gw.SERVICE_PROPOSAL_PATH):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(not directory.is_symlink() and (directory.stat().st_mode & 0o077) == 0,
             "Commissioning directory not private")
@@ -169,36 +271,76 @@ def run(link, directory, action, target=None, confirm=input):
     current = groups[FAN][LIMIT]
     print(f"MAX HIGH LEVEL: {current}% | MAX FAN OUT: {groups[FAN]['MAX FAN OUT']}%")
     print("45 parameters twice read; AUTO/no override/core status checked.")
+    print(f"HUM SETPOINT: {groups[SENSOR]['HUM SETPOINT']/100:g}% | CO2 SETPOINT: {groups[SENSOR]['CO2 SETPOINT']} ppm")
+    key = "fan"
     if action == "inspect":
         print("Pending recovery:", pending.exists())
         if pending.is_file():
             journal = json.loads(pending.read_text())
             validate_journal(journal, fingerprint)
-            expected = with_limit(journal["before"], journal["target"])
+            key = journal_key(journal)
+            expected = with_setting(journal["before"], key, journal["target"])
+            print("Pending parameter:", group_field(key)[1])
             status = ("TARGET MATCH" if groups == expected else
                       "BASELINE MATCH" if groups == journal["before"] else "MISMATCH")
             print("Pending comparison:", status)
         gw.save_service_snapshot(groups)
+        return
+    if action == "accept-baseline":
+        require(pending.is_file(), "No pending transaction")
+        journal = json.loads(pending.read_text())
+        validate_journal(journal, fingerprint)
+        key = journal_key(journal)
+        expected = journal["before"]
+        require(groups == expected, "Not BASELINE MATCH; no changes made")
+        phrase = "POWER CYCLE BASELINE"
+        print("Confirm actual DUCO power interruption after the last write/save attempt.")
+        require(confirm(f"Type {phrase}: ").strip() == phrase, "Cancelled")
+        inspect_box(link, fingerprint)
+        require(stable_groups(link) == expected, "Baseline changed")
+        check_idle(link)
+        require(json.loads(pending.read_text()) == journal, "Journal changed")
+        if key != "fan":
+            check_storage(link)
+        record = dict(journal, persistence_evidence="Operator confirmed power cycle; original 45 parameters verified; boot counter inconclusive")
+        name = archive(directory, record, "restored", expected)
+        gw.save_service_snapshot(expected)
+        if key != "fan":
+            clear_matching_proposal(proposal_path, journal)
+        print(f"BASELINE confirmed | Archive: {name}")
+        print("No DUCO write commands sent.")
         return
     if action == "accept":
         require(pending.is_file(), "No pending transaction")
         journal = json.loads(pending.read_text())
         validate_journal(journal, fingerprint)
         target = journal["target"]
-        require(journal.get("save_intent_target") == target,
+        key = journal_key(journal)
+        failed_restore = key != "fan" and journal.get("operation") == "restore"
+        require(failed_restore or journal.get("save_intent_target") == target,
                 "No recorded save attempt for this target; inspect and use --finish first")
-        expected = with_limit(journal["before"], target)
+        expected = with_setting(journal["before"], key, target)
+        if failed_restore:
+            print("Original requested target remains active; this closes a FAILED restore, not a successful restore.")
         require(groups == expected, "Unexpected readback")
-        print("Confirm actual DUCO power interruption AFTER the save attempt.")
-        require(confirm(f"Type POWER CYCLE {target}: ").strip() ==
-                f"POWER CYCLE {target}", "Cancelled")
+        label = service_target_text(key, target)
+        phrase = f"POWER CYCLE {label}" if key == "fan" else f"POWER CYCLE {key.upper()} {label}"
+        print("Confirm actual DUCO power interruption AFTER the last write/save attempt.")
+        require(confirm(f"Type {phrase}: ").strip() == phrase, "Cancelled")
         inspect_box(link, fingerprint)
         require(stable_groups(link) == expected, "Settings changed")
         require(json.loads(pending.read_text()) == journal, "Journal changed")
-        journal = dict(journal, persistence_evidence="Operator confirmed power cycle after save attempt; 45 settings verified; boot counter inconclusive")
+        check_idle(link)
+        if key != "fan":
+            check_storage(link)
+        journal = dict(journal, persistence_evidence="Operator confirmed power cycle after last write/save attempt; 45 settings verified; boot counter inconclusive")
+        if failed_restore:
+            journal = dict(journal, restore_failed=True, operation="apply")
         name = archive(directory, journal, "applied", expected)
         gw.save_service_snapshot(expected)
-        print(f"Accepted {target}% | Archive: {name}")
+        print(f"Accepted {group_field(key)[1]} {service_target_text(key, target)} | Archive: {name}")
+        if key != "fan":
+            clear_matching_proposal(proposal_path, journal)
         print("No DUCO write commands sent.")
         return
     if action == "finish":
@@ -206,9 +348,28 @@ def run(link, directory, action, target=None, confirm=input):
         journal = json.loads(pending.read_text())
         validate_journal(journal, fingerprint)
         target = journal["target"]
-        expected = with_limit(journal["before"], target)
+        key = journal_key(journal)
+        if key != "fan":
+            require("save_intent_target" not in journal,
+                    "Save already attempted; no repeat. Power-cycle, inspect, then accept matching target/baseline.")
+            if journal.get("operation") == "restore":
+                target = setting_value(journal["before"], key)
+        expected = with_setting(journal["before"], key, target)
         require(groups == expected, "Unexpected readback: no save")
-        phrase = f"SAVE {target}"
+        phrase = f"SAVE {target}" if key == "fan" else f"SAVE {key.upper()} {service_target_text(key, target)}"
+    elif action == "apply-proposal":
+        require(not pending.exists(), "Pending write: use --inspect then --restore")
+        proposal = gw.read_service_proposal(proposal_path)
+        require(proposal["identity"] == fingerprint and proposal["baseline"] == gw.inventory_digest(groups),
+                "Proposal belongs to another or changed inventory; clear and request again")
+        key, target = proposal["key"], proposal["target"]
+        original = setting_value(groups, key)
+        validate_sensor_change(key, original, target)
+        journal = {"schema":2, "identity":fingerprint, "before":groups, "key":key,
+                   "target":target, "proposal":proposal, "started_at":now(),
+                   "operation":"apply", "storage_route":"DataSave"}
+        expected = with_setting(groups, key, target)
+        phrase = f"SET {key.upper()} {service_target_text(key, target)}"
     elif action == "set":
         require(not pending.exists(), "Pending write: use --inspect then --restore")
         require(type(target) is int and 1 <= current < target <= MAX_COMMISSION_LIMIT and target-current <= 10,
@@ -238,34 +399,79 @@ def run(link, directory, action, target=None, confirm=input):
             journal = remaining[-1]
         validate_journal(journal, fingerprint)
         expected = journal["before"]
-        require(groups in (expected, with_limit(expected, journal["target"])),
+        key = journal_key(journal)
+        require(groups in (expected, with_setting(expected, key, journal["target"])),
                 "Other or unexpected settings changed: stop, inspect manually")
-        target = expected[FAN][LIMIT]
-        phrase = f"RESTORE {target}"
+        target = setting_value(expected, key)
+        if key != "fan":
+            require(groups != expected, "Original baseline already matches. If pending, power-cycle and use --accept-baseline; no save needed.")
+            require(journal.get("operation") != "restore",
+                    "Restore already attempted; no repeat. Inspect after power-cycle and accept matching target/baseline.")
+            journal = dict(journal, operation="restore", storage_route="DataSave")
+            # Deliberately discard the old application intent only when
+            # starting a distinct, locally confirmed restore transaction.
+            journal.pop("save_intent_target", None)
+            journal.pop("save_intent_at", None)
+            journal.pop("save_command", None)
+        phrase = f"RESTORE {target}" if key == "fan" else f"RESTORE {key.upper()} {target} RAW"
     if action == "finish":
-        print(f"Target {target}% already verified. Only explicit save, no FanParaSet.")
+        print(f"Target {group_field(key)[1]} {service_target_text(key, target)} already verified. Only explicit save, no parameter write.")
     else:
-        print(f"Only FanParaSet parameter 1: {current}% -> {target}%. Explicit nonvolatile save follows verified readback.")
+        print(f"Only {group_field(key)[1]}: {setting_value(groups,key)} -> {target} (raw). Explicit nonvolatile save follows verified readback.")
     print("Remain at the box; do not disconnect USB or power. This is not a measured airflow calibration.")
     require(confirm(f"Type {phrase} to continue: ").strip() == phrase, "Cancelled; no write")
+    if key != "fan":
+        print("Experimental DataSave saves the board's data globally, not only SNSR CTRL.")
+        print("45 parameters and 8 module descriptors are checked; other unsaved board data is NOT backed up.")
+        print("Proceed only if no other service/configuration changes are awaiting save.")
+        require(confirm("Type DATASAVE ALL to authorize one global save: ").strip() == "DATASAVE ALL",
+                "Cancelled; no write")
     # Re-check all preconditions after the operator has answered.
     inspect_box(link, fingerprint)
     require(stable_groups(link) == groups, "Settings changed while awaiting confirmation")
-    if not pending.exists():
-        save_new(pending, journal)
-    def mark_save_intent():
-        nonlocal journal
-        journal = dict(journal, save_intent_target=target, save_intent_at=now())
-        # Record intent before the serial write. This is not an acknowledgement.
+    if action == "apply-proposal":
+        require(gw.read_service_proposal(proposal_path) == proposal, "Proposal changed while awaiting confirmation")
+    def replace_pending(record):
         temp = directory / (".pending-save-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
-        save_new(temp, journal)
+        save_new(temp, record)
         os.replace(temp, pending)
         sync_dir(directory)
-    write_verify(link, groups, expected, mark_save_intent)
-    name = archive(directory, journal, "applied" if action in ("set", "finish") else "restored", expected)
+    if key != "fan":
+        check_storage(link)
+    if not pending.exists():
+        save_new(pending, journal)
+    elif key != "fan" and action == "restore":
+        replace_pending(journal)
+    def mark_save_intent():
+        nonlocal journal
+        journal = dict(journal, save_intent_target=target, save_intent_at=now(),
+                       save_command="NodeSaveData 1" if key == "fan" else "DataSave")
+        # Record intent before the serial write. This is not an acknowledgement.
+        replace_pending(journal)
+    write_verify(link, groups, expected, mark_save_intent, key)
+    if key != "fan":
+        # A Done and matching RAM readback do not establish persistent storage.
+        journal = dict(journal, save_acknowledged=True, post_save_readback=True)
+        replace_pending(journal)
+        gw.save_service_snapshot(expected)
+        print("DataSave acknowledged; 45 parameters match. Pending until actual DUCO power cycle.")
+        print("After power-cycle run --inspect, then --accept for TARGET MATCH or --accept-baseline for BASELINE MATCH.")
+        return
+    name = archive(directory, journal, "applied" if action in ("set", "finish", "apply-proposal") else "restored", expected)
     gw.save_service_snapshot(expected)
-    print(f"Readback verified: {target}%; all other 44 observed parameters unchanged.")
+    if key != "fan":
+        clear_matching_proposal(proposal_path, journal)
+    print(f"Readback verified: {group_field(key)[1]} {target} (raw); all other 44 observed parameters unchanged.")
     print(f"Save acknowledged; archive: {directory / name}. Persistence across box power cycle not yet verified.")
+
+def clear_matching_proposal(path, journal):
+    path = Path(path)
+    try:
+        if path.is_file() and not path.is_symlink() and json.loads(path.read_text()) == journal.get("proposal"):
+            path.unlink()
+            sync_dir(path.parent)
+    except (OSError, ValueError):
+        print("Proposal cleanup incomplete; clear from HA. No new firmware write.")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -275,6 +481,8 @@ def main():
     opts.add_argument("--restore", action="store_true")
     opts.add_argument("--finish", action="store_true")
     opts.add_argument("--accept", action="store_true")
+    opts.add_argument("--accept-baseline", action="store_true")
+    opts.add_argument("--apply-proposal", action="store_true")
     args = parser.parse_args()
     require(os.geteuid() != 0, "Run as service account")
     require(not gw.CONTROL_FLAG.exists() and not gw.MARKER_PATH.exists(),
@@ -285,7 +493,7 @@ def main():
     cfg = json.loads(Path("/opt/duco-gateway/config.json").read_text())
     link = gw.SerialLink(cfg["serial"])
     try:
-        run(link, DIRECTORY, "inspect" if args.inspect else "accept" if args.accept else "finish" if args.finish else "restore" if args.restore else "set", args.set)
+        run(link, DIRECTORY, "inspect" if args.inspect else "accept-baseline" if args.accept_baseline else "accept" if args.accept else "finish" if args.finish else "restore" if args.restore else "apply-proposal" if args.apply_proposal else "set", args.set)
     finally:
         link.close()
 

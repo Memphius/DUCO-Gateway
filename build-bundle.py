@@ -15,7 +15,7 @@ FILES = ("gateway.py", "commission.py", "install.sh", "upgrade.sh",
          "CHANGELOG.md", "SECURITY.md", "LICENSE", ".gitignore",
          "build-bundle.py", "bundle-template.sh.in",
          "tests/test_gateway.py", "tests/test_control.py", "tests/test_commission.py",
-         "tests/test_diagnostics.py", "tests/test_service_inventory.py")
+         "tests/test_diagnostics.py", "tests/test_service_inventory.py", "tests/test_service_proposal.py")
 if len(sys.argv) != 2:
     raise SystemExit("Usage: python3 build-bundle.py OUTPUT.sh")
 raw = io.BytesIO()
