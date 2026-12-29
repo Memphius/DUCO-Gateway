@@ -98,10 +98,11 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gateway.read_command(fake, cmd)
         discovery = dict(gateway.service_payloads())
-        self.assertEqual(len(discovery), 9)
+        self.assertEqual(len(discovery), len(gateway.SERVICE_FIELDS))
         for p in discovery.values():
             self.assertNotIn("command_topic", p)
             self.assertEqual(p["entity_category"], "diagnostic")
+            self.assertEqual(p["device"]["child_device"], gateway.SERVICE_CHILD)
 
 if __name__ == "__main__":
     unittest.main()

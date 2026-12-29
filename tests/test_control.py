@@ -296,7 +296,7 @@ class ControlTests(unittest.TestCase):
         self.assertTrue(self.marker.exists())
 
     def test_bad_values_and_offline(self):
-        for value in ("0", "100", "255", "60;reset", "19", "40.5"):
+        for value in ("-1", "100", "255", "60;reset", "99", "40.5"):
             self.c.command("percent", value, 1, lambda: True)
         self.assertEqual(self.c.percent, 40)
         self.c.command("percent", "55.0", 1, lambda: True)
@@ -352,7 +352,7 @@ class WireTests(unittest.TestCase):
 
     def test_control_discovery_nonretained_commands_and_lwt(self):
         messages = dict(gateway.control_payloads())
-        self.assertEqual(len(messages), 4)
+        self.assertEqual(len(messages), 9)
         for payload in messages.values():
             self.assertFalse(payload["retain"])
             self.assertEqual(payload["qos"], 0)
@@ -374,9 +374,9 @@ class WireTests(unittest.TestCase):
         finally:
             gateway.STOP.clear()
 
-    def test_serial_overrides_reject_arbitrary_and_low_values(self):
+    def test_serial_overrides_reject_zero_and_arbitrary_values(self):
         link = gateway.SerialLink("test")
-        for value in (0, 10, 100, -1, True, "40", "40\rReset"):
+        for value in (0, 99, 100, -1, True, "40", "40\rReset"):
             with self.assertRaises(ValueError):
                 link.set_override(value)
 
@@ -431,12 +431,13 @@ class DynamicLimitTests(unittest.TestCase):
         self.assertEqual(self.link.calls,[])
         self.assertFalse(self.c.verified)
 
-    def test_above60_max15minutes(self):
+    def test_above60_supports_30minutes(self):
         self.config(80)
         self.c.command("percent","75",1,lambda:True)
         self.c.command("duration","30",1,lambda:True)
         self.start()
-        self.assertEqual(self.link.calls,[])
+        self.assertEqual(self.link.calls,[75])
+        self.assertEqual(self.c.state()["boost_seconds"],1800)
 
     def test_restart_recovers_80_without_limit_read(self):
         self.config(80)
@@ -616,16 +617,352 @@ class Release100Tests(unittest.TestCase):
         self.assertEqual(self.link.calls, [])
         self.assertTrue(self.marker.exists())
 
-    def test_high_short_duration_still_enforced(self):
+    def test_high_long_duration_supervised(self):
         self.link.limit = 98
         self.c.inspect()
         self.c.observe(self.link.measure())
         self.c.command("percent", "98", 1, lambda: True)
-        self.c.command("duration", "30", 1, lambda: True)
+        self.c.command("duration", "60", 1, lambda: True)
         self.start()
-        self.assertEqual(self.link.calls, [])
+        self.assertEqual(self.link.calls, [98])
+        self.assertTrue(self.marker.exists())
+        self.now += 3600
+        self.c.check_deadline(True, 1)
+        self.assertEqual(self.link.calls, [98, 255])
         self.assertFalse(self.marker.exists())
 
     def test_discovery_matches_full_range(self):
         payload = dict(gateway.control_payloads(98))["homeassistant/number/duco_gateway/boost_percent/config"]
-        self.assertEqual((payload["min"], payload["max"], payload["step"]), (20, 98, 1))
+        self.assertEqual((payload["min"], payload["max"], payload["step"]), (0, 98, 1))
+
+# Sample matching the user's 29 December 2026 direct SSH read, without IDs.
+PROFILE = """nodeconfigget 1
+ 1. AutoMin        :   10 %    [10:5:100]
+ 2. AutoMax        :  100 %    [10:5:100]
+ 3. Capacity       :    0 m3/h [0:5:750]
+ 7. Manual 1       :   15 %    [0:5:50]
+ 8. Manual 2       :   50 %    [15:5:100]
+ 9. Manual 3       :  100 %    [50:5:100]
+10. Manual Timeout :   15 min  [5:5:9995]
+Done
+> """
+
+class ManualProfileTests(unittest.TestCase):
+    def test_exact_labels(self):
+        self.assertEqual(gateway.parse_manual_profiles(PROFILE),
+                         {"auto_min":10,"auto_max":100,"manual_low":15,"manual_middle":50,
+                          "manual_high":100,"manual_timeout":15})
+
+    def test_invalid_profiles_refused(self):
+        for bad in (PROFILE.replace("Manual 2","Unrelated"),
+                    PROFILE.replace("50 %    [15","5 %    [15"),
+                    PROFILE.replace("100 %    [50","101 %    [50"),
+                    PROFILE.replace("15 min","0 min"),
+                    PROFILE.replace(" 7. Manual 1", " 8. Manual 1"),
+                    PROFILE + "\n 7. Manual 1 : 15 %"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gateway.parse_manual_profiles(bad)
+
+    def test_exact_read_only_allowlist(self):
+        with patch("gateway.exchange",return_value=PROFILE) as exchange:
+            self.assertEqual(gateway.read_command(object(),gateway.PROFILE_COMMAND),PROFILE)
+            for cmd in ("NodeConfigSet 1 7 20", "NodeConfigGet 2", "NodeSetState 1 MAN3",
+                        "NodeSetOverrule 1 0"):
+                with self.assertRaises(ValueError):
+                    gateway.read_command(object(),cmd)
+            self.assertEqual(exchange.call_count,1)
+
+    def test_profile_two_reads_must_match(self):
+        link=gateway.SerialLink("test")
+        with patch.object(link,"open"), patch("gateway.read_command",side_effect=[PROFILE,PROFILE.replace("50 %    [15","55 %    [15")]):
+            with self.assertRaises(ValueError):
+                link.read_manual_profiles()
+
+    def test_profile_second_read_defers_to_queued_command(self):
+        link=gateway.SerialLink("test")
+        cancelled=Mock(side_effect=[False, True])
+        with patch.object(link,"open"), patch("gateway.read_command",return_value=PROFILE) as read:
+            with self.assertRaises(InterruptedError):
+                link.read_manual_profiles(cancelled=cancelled)
+            self.assertEqual(read.call_count,1)
+
+    def test_discovery_options(self):
+        d=dict(gateway.control_payloads(98))
+        self.assertEqual(d["homeassistant/select/duco_gateway/preset/config"]["options"],
+                         ["AUTO","Laag","Midden","Hoog","Boost"])
+        self.assertEqual(d["homeassistant/select/duco_gateway/boost_minutes/config"]["options"],
+                         ["15","30","45","60"])
+        self.assertIn("homeassistant/sensor/duco_gateway/last_result/config",dict(gateway.control_sensors()))
+        sensors=dict(gateway.control_sensors())
+        self.assertIn("homeassistant/sensor/duco_gateway/profile_status/config",sensors)
+        self.assertEqual(sensors["homeassistant/sensor/duco_gateway/profile_captured_at/config"]["device_class"],"timestamp")
+
+class ProfileControlTests(unittest.TestCase):
+    setUp = ControlTests.setUp
+    start = ControlTests.start
+
+    def init_profiles(self, limit=90):
+        self.link.limit=limit
+        self.c.inspect()
+        self.c.observe(self.link.measure())
+        self.link.read_manual_profiles=Mock(return_value=gateway.parse_manual_profiles(PROFILE))
+
+    def select(self,name):
+        self.c.command("preset",name,1,lambda:True)
+
+    def test_all_supported_durations_with_high_percentage(self):
+        self.init_profiles(98)
+        for minutes in (15,30,45,60):
+            self.c.command("percent","98",1,lambda:True)
+            self.c.command("duration",str(minutes),1,lambda:True)
+            self.start()
+            self.assertEqual(self.link.raw,98)
+            self.assertEqual(self.c.state()["boost_seconds"],minutes*60)
+            self.assertEqual(self.c.state()["preset"],"Boost")
+            self.now+=minutes*60
+            self.c.check_deadline(True,1)
+            self.assertEqual(self.link.raw,255)
+            self.assertFalse(self.marker.exists())
+
+    def test_zero_is_auto_no_serial_write(self):
+        self.c.command("percent","0",1,lambda:True)
+        self.assertEqual(self.c.percent,0)
+        self.start()
+        self.assertEqual(self.link.calls,[])
+        self.assertEqual(self.c.state()["preset"],"AUTO")
+        self.assertIn("0%",self.c.last_result)
+
+    def test_low_percent_below_current_demand_refused(self):
+        self.c.command("percent","1",1,lambda:True)
+        self.assertEqual(self.c.percent,1)
+        self.start()
+        self.assertEqual(self.link.calls,[])
+        self.assertIn("vraag",self.c.last_result)
+
+    def test_low_profile_uses_actual_config_value(self):
+        self.init_profiles()
+        self.select("Laag")
+        self.assertEqual(self.link.calls,[15])
+        self.assertEqual(self.c.state()["preset"],"Laag")
+        self.assertEqual(self.c.state()["manual_low"],15)
+
+    def test_middle_to_high_releases_first_caps_to_90(self):
+        self.init_profiles()
+        self.c.command("duration","45",1,lambda:True)
+        self.select("Midden")
+        self.assertEqual(self.c.state()["preset"],"Midden")
+        self.select("Hoog")
+        self.assertEqual(self.link.calls,[50,255,90])
+        self.assertEqual(self.c.state()["preset"],"Hoog")
+        self.assertEqual(self.c.state()["boost_seconds"],2700)
+        self.assertEqual(self.marker.read(),90)
+        self.select("AUTO")
+        self.assertEqual(self.link.calls,[50,255,90,255])
+        self.assertEqual(self.c.state()["preset"],"AUTO")
+
+    def test_preset_high_does_not_override_lower_limit(self):
+        self.init_profiles(80)
+        self.select("Hoog")
+        self.assertEqual(self.link.calls,[80])
+        self.assertEqual(self.marker.read(),80)
+
+    def test_failed_release_blocks_preset_switch(self):
+        self.init_profiles()
+        self.select("Midden")
+        self.link.fail_restore=True
+        self.select("Hoog")
+        self.assertTrue(self.marker.exists())
+        self.assertEqual(self.link.calls,[50,255])
+        self.assertEqual(self.c.status,"recovery_pending")
+
+    def test_same_preset_does_not_extend(self):
+        self.init_profiles()
+        self.select("Midden")
+        orig=self.c.deadline
+        self.now+=30
+        self.select("Midden")
+        self.assertEqual(self.link.calls,[50])
+        self.assertEqual(self.c.deadline,orig)
+
+    def test_unavailable_profile_never_guesses(self):
+        self.init_profiles()
+        self.link.read_manual_profiles.side_effect=ValueError("incomplete")
+        self.select("Hoog")
+        self.assertEqual(self.link.calls,[])
+        self.assertFalse(self.marker.exists())
+        self.assertIn("Voorcontrole",self.c.last_result)
+
+    def test_presets_respect_humidity_and_native_manual_mode(self):
+        self.init_profiles()
+        self.link.humidity=60
+        self.select("Midden")
+        self.assertEqual(self.link.calls,[])
+        self.link.humidity=10
+        self.link.mode="MAN2"
+        self.select("Hoog")
+        self.assertEqual(self.link.calls,[])
+
+    def test_target_increases_cancels(self):
+        self.init_profiles()
+        self.select("Midden")
+        self.link.target=70
+        self.c.observe(self.link.measure())
+        self.assertEqual(self.link.calls,[50,255])
+
+    def test_stale_profile_data_remains_visible_with_warning(self):
+        self.init_profiles()
+        self.assertEqual(self.c.state()["profile_status"],"Onbekend")
+        self.c.cache_profiles(gateway.parse_manual_profiles(PROFILE))
+        self.assertEqual(self.c.state()["manual_middle"],50)
+        self.assertEqual(self.c.state()["profile_status"],"Actueel")
+        captured=self.c.state()["profile_captured_at"]
+        self.now+=1201
+        self.assertEqual(self.c.state()["manual_middle"],50)
+        self.assertEqual(self.c.state()["profile_status"],"Verouderd")
+        self.assertEqual(self.c.state()["profile_captured_at"],captured)
+
+    def test_reopened_uart_refreshes_immediately(self):
+        self.init_profiles()
+        self.c.cache_profiles(gateway.parse_manual_profiles(PROFILE))
+        self.assertFalse(self.c.profile_refresh_due())
+        self.link.close()
+        self.assertEqual(self.c.state()["manual_high"],100)
+        self.assertEqual(self.c.state()["profile_status"],"Verouderd")
+        self.assertFalse(self.c.profile_refresh_due())
+        self.link.open()
+        self.assertTrue(self.c.profile_refresh_due())
+        self.assertTrue(self.c.refresh_profiles())
+        self.assertEqual(self.c.state()["profile_status"],"Actueel")
+        self.assertFalse(self.c.profile_refresh_due())
+        self.assertEqual(self.link.calls,[])
+
+    def test_failed_background_refresh_retains_snapshot_and_backs_off(self):
+        self.init_profiles()
+        self.c.cache_profiles(gateway.parse_manual_profiles(PROFILE))
+        self.link.open()
+        self.link.read_manual_profiles.side_effect=TimeoutError("NodeConfigGet 1: incomplete prompt (20 bytes)")
+        self.assertFalse(self.c.refresh_profiles())
+        state=self.c.state()
+        self.assertEqual(state["manual_low"],15)
+        self.assertEqual(state["profile_status"],"Verouderd")
+        self.assertFalse(self.c.verified)
+        self.link.open()
+        self.assertFalse(self.c.profile_refresh_due())
+        self.now+=gateway.PROFILE_RETRY_INTERVAL
+        self.assertTrue(self.c.profile_refresh_due())
+        self.link.read_manual_profiles.side_effect=None
+        self.link.read_manual_profiles.return_value=dict(gateway.parse_manual_profiles(PROFILE),manual_middle=55)
+        self.assertTrue(self.c.refresh_profiles())
+        self.assertEqual(self.c.state()["manual_middle"],55)
+        self.assertEqual(self.c.state()["profile_status"],"Actueel")
+        self.assertEqual(self.link.calls,[])
+
+    def test_periodic_refresh_after_15_minutes(self):
+        self.init_profiles()
+        self.c.cache_profiles(gateway.parse_manual_profiles(PROFILE))
+        self.now+=gateway.PROFILE_REFRESH_INTERVAL-1
+        self.assertFalse(self.c.profile_refresh_due())
+        self.now+=1
+        self.assertTrue(self.c.profile_refresh_due())
+        self.assertTrue(self.c.refresh_profiles())
+
+    def test_stale_cache_cannot_authorize_named_start(self):
+        self.init_profiles()
+        self.c.cache_profiles(gateway.parse_manual_profiles(PROFILE))
+        self.link.open()
+        self.link.read_manual_profiles.side_effect=ValueError("incomplete")
+        self.assertEqual(self.c.state()["profile_status"],"Verouderd")
+        self.select("Hoog")
+        self.assertEqual(self.link.calls,[])
+        self.assertFalse(self.marker.exists())
+
+    def test_different_board_never_displays_old_values(self):
+        self.init_profiles()
+        self.c.cache_profiles(gateway.parse_manual_profiles(PROFILE))
+        self.link.identity="b"*64
+        self.link.open()
+        self.assertIsNone(self.c.state()["manual_low"])
+        self.assertEqual(self.c.state()["profile_status"],"Onbekend")
+        self.assertIsNone(self.c.state()["profile_captured_at"])
+        self.assertTrue(self.c.profile_refresh_due())
+
+    def test_incompatible_board_forgets_cache(self):
+        self.init_profiles()
+        self.c.cache_profiles(gateway.parse_manual_profiles(PROFILE))
+        self.link.open()
+        self.link.supported=False
+        self.assertFalse(self.c.refresh_profiles())
+        self.assertEqual(self.c.state()["profile_status"],"Onbekend")
+        self.assertIsNone(self.c.state()["manual_high"])
+        self.assertEqual(self.link.calls,[])
+
+    def test_refresh_defers_to_queued_commands_and_owned_boost(self):
+        self.init_profiles()
+        self.assertFalse(self.c.refresh_profiles(cancelled=lambda:True))
+        self.link.read_manual_profiles.assert_not_called()
+        self.select("Midden")
+        n=self.link.read_manual_profiles.call_count
+        self.link.open()
+        self.assertFalse(self.c.refresh_profiles())
+        self.assertEqual(self.link.read_manual_profiles.call_count,n)
+        self.assertEqual(self.link.calls,[50])
+
+    def test_auto_inbox_prioritizes_selector(self):
+        i=gateway.Inbox()
+        i.connection(True)
+        i.receive(gateway.CONTROL_BASE+"/set/preset",b"Hoog",False)
+        i.receive(gateway.CONTROL_BASE+"/set/preset",b"AUTO",False)
+        self.assertEqual(i.pop()[:2],("auto","AUTO"))
+        self.assertIsNone(i.pop())
+
+class LocalStandSettingsTests(unittest.TestCase):
+    setUp = ControlTests.setUp
+    init_profiles = ProfileControlTests.init_profiles
+    select = ProfileControlTests.select
+
+    def test_persistent_local_stand_setpoints(self):
+        path=Path(self.temp.name)/"preset-settings.json"
+        self.c.settings=gateway.PresetSettings(path)
+        self.init_profiles(98)
+        for key,val in (("low",20),("middle",48),("high",98)):
+            self.c.command(key,str(val),1,lambda:True)
+        self.assertEqual(self.link.calls,[])
+        self.assertEqual(gateway.PresetSettings(path).values,{"low":20,"middle":48,"high":98})
+        self.assertEqual(self.c.state()["preset_high"],98)
+        self.select("Midden")
+        self.assertEqual(self.link.calls,[48])
+        self.select("AUTO")
+        self.c.command("preset_defaults","DEFAULTS",1,lambda:True)
+        self.assertEqual(gateway.PresetSettings(path).values,{})
+        self.assertEqual(self.c.state()["preset_middle"],50)
+
+    def test_invalid_file_fail_closed(self):
+        path=Path(self.temp.name)/"preset-settings.json"
+        path.write_text('{"version":1,"values":{"high":255}}')
+        self.c.settings=gateway.PresetSettings(path)
+        self.init_profiles()
+        self.select("Hoog")
+        self.assertEqual(self.link.calls,[])
+        self.assertIn("niet leesbaar",self.c.last_result)
+
+    def test_changed_limit_blocks_custom_high(self):
+        self.init_profiles(98)
+        self.c.command("high","98",1,lambda:True)
+        self.link.limit=90
+        self.select("Hoog")
+        self.assertEqual(self.link.calls,[])
+        self.assertEqual(self.c.status,"idle")
+
+    def test_zero_stand_no_zero_write(self):
+        self.init_profiles()
+        self.c.command("low","0",1,lambda:True)
+        self.select("Laag")
+        self.assertEqual(self.link.calls,[])
+        self.assertIn("AUTO",self.c.last_result)
+
+    def test_config_while_active_rejected(self):
+        self.init_profiles()
+        self.select("Midden")
+        self.c.command("middle","70",1,lambda:True)
+        self.assertEqual(self.link.calls,[50])
+        self.assertEqual(self.c.settings.values,{})
