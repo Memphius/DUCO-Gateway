@@ -10,16 +10,15 @@ evidence. The default installation is monitoring only. No cloud dependency.
   administration access through the firewall.
 - Do not publish retained actuator commands. Do not share broker credentials,
   addresses, serial numbers, raw logs or transaction archives in public issues.
-- Active writes are restricted to node 1, defined boost values and AUTO
-  recovery. Persistent settings are restricted to the separate local
-  commissioning CLI. SERVICE MQTT numbers stage drafts only; they cannot
-  trigger persistent writes. Drafts are time-limited, baseline/board-bound,
-  and are applied one at a time only with a local typed confirmation, full
-  readback and a private recovery journal. Restrict publish permissions on
-  the new proposal topics too. Local preset preferences are not DUCO parameters and
-  never replay a command. Zero percent is AUTO, not a fan stop. All positive
-  starts check current demand, the physical limit and the local ceiling. No
-  automatic boost is started on boot.
+- Active writes are restricted to verified node-1 boost/AUTO and the two
+  bounded live SERVICE setpoints. A durable journal precedes each write;
+  readback is verified without replay. Regular edits do not persist data.
+  Global DataSave requires a separate two-action, short-lived HA confirmation
+  and fresh inventory/module checks. No generic serial or shell commands
+  are exposed. Local preset preferences are not DUCO parameters. Zero
+  percent is AUTO, not a fan stop. Positive starts check current demand,
+  physical limit and local ceiling. No automatic boost starts on boot.
+  Restrict SERVICE and control publishing to trusted HA administrators.
 - A stale firmware-profile display is informational only and never permits a
   write. A named profile requires freshly verified hardware and matching reads.
   The gateway does not assume a native MAN/CNT timer or send guessed commands.

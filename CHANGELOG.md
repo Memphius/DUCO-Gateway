@@ -1,5 +1,24 @@
 # Release history
 
+## 1.1.5 — 29 December 2026
+
+- Fix stale version check in enable-control.sh (previously 1.1.3).
+- Keep parent-device control discovery intact in monitoring mode; availability still gates commands.
+- Add directly applied, double-read verified live RH and experimental CO2 setpoints under SERVICE.
+- Separate, time-limited two-action global save and operator-confirmed power-cycle readback.
+- Durable journal before each write; bounded retry of reads, no automatic write replay or old-proposal replay.
+- Optional one-time installer control opt-in; regular HA operation requires no SSH.
+- Field validation: operational controls returned in HA. Humidity changed
+  from 65% to 70% through HA, read back at 70%, and was confirmed permanent
+  after a separate save attempt and operator-confirmed DUCO power cycle.
+  AUTO, no override, idle regulation and no core error were observed.
+- Known limitation: periodic SERVICE inventory may temporarily be marked
+  stale after a serial connection change; a fresh verified read is required
+  for any subsequent setpoint write. CO2 and new boost durations remain
+  experimental / not field-tested in this release confirmation.
+- 185 regression tests passed locally.
+
+
 ## 1.1.4 — 29 December 2026
 
 - Previous humidity test: the 65% RAM write succeeded; the node-specific

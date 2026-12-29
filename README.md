@@ -1,6 +1,6 @@
 # DUCO Gateway (Raspberry Pi)
 
-**v1.1.4 — humidity setpoint persistence observed on the supported board; CO2 commissioning remains experimental; SERVICE device inside Home Assistant MQTT, explicit configuration proposals and readback, supervised profiles, 15/30/45/60-minute boost, monitoring, diagnostics and reversible commissioning. Default boost maximum remains 80%; staged local opt-ins support up to 98%.** An independent Python bridge for
+**v1.1.5 — restores the operational MQTT controls and adds verified live humidity/CO2 setpoint adjustment within the SERVICE device. Permanent storage is optional and separately confirmed. CO2 remains experimental. Default boost maximum remains 80%; staged local opt-ins support up to 98%.** An independent Python bridge for
 a DucoBox Silent and Home Assistant via local MQTT. This is not an official DUCO
 product. No Internet or cloud service is needed during operation.
 
@@ -15,9 +15,9 @@ product. No Internet or cloud service is needed during operation.
   `homeassistant/{sensor,number,select,button}/duco_gateway/#`. If active
   control is enabled, the bridge additionally needs subscription/read permission
   on `duco/gateway/control/set/+`; Home Assistant needs publish permission there.
-  For SERVICE proposals the gateway also needs subscription/read access to
+  For SERVICE adjustment the gateway also needs subscription/read access to
   `duco/gateway/service/proposal/set/+`; HA needs publish permission there.
-  These topics stage local proposals only and cannot directly write DUCO settings.
+  These topics can change the two allowlisted settings when local control opt-in is enabled. Restrict publish permissions to trusted HA administrators.
 - The installing account must be in the `dialout` group and have sudo rights.
 
 Only **one gateway instance per MQTT broker** is supported in this release.
@@ -88,9 +88,10 @@ after two minutes. No hardware identifiers are published.
 - No hardware serial numbers or raw diagnostic logs are published.
 - In read-only mode the bridge sends the allowlisted measurements and read-only
   diagnostics. The only serial exception is recovery of a previously owned boost.
-  SERVICE proposals are local files only, not hardware changes.
-- Active mode adds only the verified node-1 override and release commands.
-  No calibration, reset, installer or persistent DUCO settings are changed.
+  No new SERVICE write is accepted while control is disabled.
+- Active mode adds verified node-1 override/release and the two allowlisted
+  live setpoint commands. Separate explicit confirmation is required for
+  global persistence. No calibration, arbitrary commands or reset are exposed.
 - The original ventilation and humidity control remain independent of HA
   outside an override. A higher observed humidity demand cancels a boost.
 
@@ -272,35 +273,37 @@ This is a child device of DucoBox Silent in Home Assistant's device registry
 (using MQTT single-component discovery with `device.child_device`); not a Lovelace
 dashboard, a second broker, or a separately installed custom integration.
 Use a Home Assistant version that supports MQTT child devices.
-The **Configuration** section contains proposal controls. Firmware readback
+The **Configuration** section contains live setpoint controls and separate storage actions. Firmware readback
 and service history/status are in **Diagnostics**. The parent device retains
 live sensors and operational controls. Existing service/profile sensor unique
 IDs and discovery topics are stable. No separate YAML/dashboard installation.
 
 ### Entity reference: service configuration
 
-The two editable numbers are **proposals**, not actual firmware values. The
-read-only diagnostic sensors are the source of truth. This first supervised
-release intentionally requires a local confirmation for a permanent write.
-All ranges below are gateway commissioning policy, not manufacturer certified
-limits. Never change parameters to bypass demand, building ventilation
-requirements or measured airflow limits.
+The two configuration numbers now set the **actual live firmware setting**,
+after checking the hardware and reading all 45 parameters twice. A confirmed
+value is shown only after readback. The original MQTT unique IDs and topics
+are preserved (including the old internal word `proposal`). No SSH
+confirmation is required for daily use after one-time local control opt-in.
+All ranges are gateway policy, not manufacturer-certified limits.
 
 | Entity in SERVICE | Type / units | Effect and limits |
 |---|---|---|
-| Vochtsetpoint voorstel | Configuration number, % | Stages a humidity target, 50–80% in 1% steps, at most 10 percentage points from the current setting. Lowering may make the box request more extraction sooner/longer; raising may allow higher humidity. The duct reading is not necessarily the bathroom room RH. No firmware change until locally confirmed. |
-| CO2 setpoint voorstel | Configuration number, ppm | Stages a CO2 target, 600–1000 ppm, 50 ppm steps, at most 200 ppm per transaction. Lowering may increase ventilation when a compatible CO2 sensor is present; raising may permit higher CO2. A value does not prove a CO2 sensor exists. |
-| Wis SERVICE voorstel | Configuration button | Discards only the unapplied draft. Does not restore a saved firmware change. |
-| SERVICE wijzigingsstatus | Diagnostic sensor | Shows no draft, waiting for local confirmation, invalid/expired proposal, or recovery required. A proposal is not an acknowledgement or successful save. |
+| Vochtsetpoint (live) | Configuration number, % RH | 50–80% in 1% steps, at most 10 percentage points per change. Lowering may increase extraction and heat loss; raising may permit more moisture. Duct RH is not necessarily bathroom RH. |
+| CO2 setpoint (experimenteel, live) | Configuration number, ppm | 600–1000 ppm, 50 ppm steps, at most 200 ppm per change. Requires a compatible CO2 sensor for a functional effect. Not hardware-tested. |
+| Annuleer SERVICE aanvraag | Button | Cancels a queued request or old draft; does not reverse a setting already written. |
+| Bereid globale DUCO-opslag voor | Button | Arms storage for 120 seconds for the current confirmed settings, in the same MQTT session. |
+| Bevestig globale opslag (alle DUCO-data) | Button | Explicitly authorises one global DataSave after fresh checks. Can also commit other unsaved board settings. Never automate. |
+| Bevestig uitgevoerde DUCO-spanningscyclus | Button | After physically power-cycling the DUCO box, compares the full observed settings against the expected or original baseline. The operator, not the gateway, confirms the power interruption. |
+| SERVICE wijzigingsstatus | Diagnostic sensor | Pending read, confirmed live value, storage verification, expired request or recovery required. |
 
-Only one proposal may be pending at a time; a new value for that same field
-replaces it, while a different field requires completing or clearing the old
-draft. A proposal expires after 30 minutes. Requests are accepted only with
-fresh, matching service inventory and no owned boost or pending commissioning.
-The broker subscription uses the same bounded session-scoped, non-retained
-command mechanism. In read-only mode proposals still work. No MQTT message
-can call the firmware write routine. Do not retain or automate commissioning
-requests. The actual firmware value stays unchanged until proven by readback.
+The box must be in AUTO with no override, no countdown, no pending local
+commissioning and no owned boost. A stale service inventory does not authorise
+a write: fresh hardware checks are made for each new request; failed reads
+retry for up to 180 seconds without repeating a parameter write. Requests
+expire or are cancelled on disconnect. The setting is verified in RAM before
+reporting success; **a normal edit never calls DataSave**. An earlier draft
+from an older release is not applied automatically.
 
 ### Entity reference: actual service values
 
@@ -309,10 +312,10 @@ sensors. They are not controls.
 
 | Entity in SERVICE | Units / interpretation | What changing the underlying firmware setting may affect |
 |---|---|---|
-| Service vochtsetpoint | % RH; `SensorCtrlParaGet 0` | The humidity regulation threshold/reference. Lower values can increase extraction and heat loss; higher values can permit more moisture. Proposal supported. |
+| Service vochtsetpoint | % RH; `SensorCtrlParaGet 0` | The humidity regulation threshold/reference. Lower values can increase extraction and heat loss; higher values can permit more moisture. Live adjustment supported. |
 | Service vochthysterese | percentage points RH; index 1 | The separation between switching thresholds; may influence cycling and response. Exact control algorithm is firmware-dependent. Not writable in this release. |
 | Service vochtstijgingsdetectie | 0/1; index 2 | Enables/disables humidity-rise logic if supported. Exact behaviour depends on other delta parameters. Not writable. |
-| Service CO2 setpoint | ppm; index 14 | CO2 demand reference if a compatible sensor is fitted. Proposal supported; do not assume there is a sensor. |
+| Service CO2 setpoint | ppm; index 14 | CO2 demand reference if a compatible sensor is fitted. Experimental live adjustment supported; do not assume there is a sensor. |
 | Service CO2 hysterese | ppm; index 31 | May change the CO2 control deadband and cycling. Not writable. |
 | Service automatische kalibratie | 0/1 | Reports the enabled flag, not whether calibration is currently running. Calibration can change airflow calibration; the gateway cannot start calibration. |
 | Service maximumstand | % | `FanParaGet` MAX HIGH LEVEL, a configured fan/high-level limit used to bound gateway boosts. Separate from native Manual 3 and AutoMax, not a measured airflow or guarantee of automatic-demand cap. Local fan commissioning only. |
@@ -343,66 +346,41 @@ local gateway presets; they do not overwrite these six firmware settings.
 
 ### How to validate and apply a first setpoint
 
-1. Wait for 45 parameters, current service status and the correct **actual**
-   humidity/CO2 values. The SERVICE configuration numbers represent drafts.
-2. Enter one proposed value (for example 65% from 70% RH). Check the
-   modification-status sensor. Do not expect actual humidity regulation to
-   change yet.
-3. At the physical box, supervised, with AUTO and no override, disable
-   gateway boost control and apply the proposed value locally within 30 min:
+1. After installing 1.1.5 and enabling normal control once, open the SERVICE
+   child device. Verify actual humidity and CO2 values are displayed.
+2. Enter one new humidity value (for example 65% from 70% RH). Wait for the
+   SERVICE status to confirm actual DUCO readback. It sends a single
+   `SensorCtrlParaSet 0 6500` only after a healthy board/core check and two
+   matching reads of all 45 monitored parameters. CO2 uses index 14 and ppm.
+3. No terminal confirmation or persistent save is needed for the live change.
+   A timeout or uncertain acknowledgement triggers read-only comparison
+   against the private journal, never a repeated write. An unexpected
+   configuration blocks further changes. To reverse a confirmed unsaved
+   change, explicitly set the old value again.
+4. Only if persistence is needed, and no unrelated board settings are
+   awaiting save, press **Bereid globale DUCO-opslag voor**, then **Bevestig
+   globale opslag (alle DUCO-data)** within 120 seconds. The gateway rechecks
+   45 monitored settings, identity, AUTO/no override/core status and the
+   eight expected healthy DATAMNGR module descriptors, then attempts DataSave
+   once. This can save data outside the observed 45 parameters; it is not a
+   full backup. Acknowledgement alone is not proof of persistence.
+5. After the save attempt, carry out an actual DUCO power interruption using
+   the normal safe power-disconnection method (not a Pi restart). Press
+   **Bevestig uitgevoerde DUCO-spanningscyclus** only after that interruption.
+   Matching original values indicate the save did not persist; matching target
+   values support persistence. Other values stop further control pending
+   investigation. No additional write is sent. No automatic power cycle
+   or independent power-cycle detection is provided.
 
-   ```sh
-   cd ~/DUCO-Gateway-1.1.4
-   bash enable-control.sh --disable
-   bash commission.sh --apply-proposal
-   ```
-
-   The terminal shows the actual raw before/after values and asks for a typed
-   confirmation such as `SET HUMIDITY 65` or `SET CO2 750`. RH is transmitted
-   in hundredths of percent (6500 = 65%); CO2 uses ppm. It verifies the
-   physical identity, all 45 settings twice, AUTO/no override/core status and
-   the exact draft baseline. It saves a private transaction before sending
-   one allowlisted parameter write (`SensorCtrlParaSet 0` or `14`), verifies
-   all 45 settings twice, then requests one **experimental `DataSave`** and
-   verifies again. The operator must additionally type `DATASAVE ALL` before
-   any new parameter write. Unlike a node-specific save, DataSave can commit
-   other unsaved board data. Only proceed when no other settings are awaiting
-   save. All eight DATAMNGR module descriptors must match the observed
-   BMB-BASIC 2V3 / 14033.5.4.0 layout (including SNSR CTRL) and report OK
-   before writing, immediately before saving and after a confirmed reply.
-   This checks descriptors and 45 observed settings, not all firmware bytes.
-   On 29 December 2026, the 70% → 65% humidity change persisted after an
-   operator-confirmed physical power interruption on the supported board,
-   despite an uncertain DataSave acknowledgement. CO2 storage and its
-   actual control effect remain untested; do not assume the same result.
-   Any unexpected value or uncertain reply stops the procedure. Neither a
-   parameter write nor a save with recorded intent is automatically retried.
-   No automatic hardware write happens from HA.
-4. After the local command restarts monitoring, run `--inspect`. If TARGET
-   MATCH and a save was attempted, carry out an actual DUCO power cycle using
-   the normal safe power-disconnection method (not a Pi restart). Run
-   `--inspect` again. If TARGET MATCH, run `--accept` and confirm the actual
-   power interruption. If BASELINE MATCH, run `--accept-baseline` and confirm
-   the actual power interruption. Both are read-only and archive the journal.
-   If MISMATCH, stop; do not unlock or send another save. A successful
-   DataSave reply and matching RAM readback alone leave the journal pending.
-   The boot counter may not change, so the power interruption is operator-
-   confirmed, not automatically proven. Check fresh HA telemetry and compare
-   humidity peaks and time to return to baseline over comparable showers.
-   A lower setpoint alone does not establish improved room humidity.
-
-If a parameter-write reply is uncertain, keep boost disabled and inspect.
-Only if the desired target matches and **no save intent exists** can
-`--finish` send a single explicitly confirmed DataSave without replaying the
-parameter write. Never repeat a save with recorded intent. After a confirmed
-target has persisted, `--restore` can start a distinct supervised transaction
-to restore the previous setting; repeat the power-cycle verification. If the
-restore fails and the previously requested target persists after a real
-power interruption, `--accept` archives the failed restore as such. If only
-the original baseline matches after the interruption, `--accept-baseline`
-sends no write. Do not remove pending files manually. Read-only monitoring
-restarts on exit. Keep boost disabled until recovery is complete. Enabling
-boost is a separate local action.
+The 1.1.4 local humidity save was field-tested. On 29 December 2026 the
+1.1.5 HA workflow also verified a 65% → 70% RH change and retained 70%
+after an operator-confirmed physical DUCO power interruption, with the
+service reporting permanent confirmation. The box returned to AUTO with
+no override and no core error. CO2 storage and its actual control effect
+remain untested. Compare comparable showers to establish any reduction in humidity.
+Legacy local commissioning remains available with a matching installed build,
+but is blocked while a live transaction is open. Do not remove pending files
+manually or send retained service or actuator commands.
 
 ### Service inventory and private backup
 
@@ -420,47 +398,50 @@ Actual connection loss still makes the entities unavailable.
 Complete captures archive 45 recognised settings under
 `/var/lib/duco-gateway/service-inventory/inventory-*.json`. Files are private
 and immutable by the application; unchanged settings reuse the most recent
-archive. The unapplied proposal is in `service-proposal.json`; write
-transactions are in `commissioning/`. These are partial configuration
+archive. Legacy unapplied proposals can remain in `service-proposal.json`;
+local transactions are in `commissioning/` and live transactions in
+`live-setpoints.json`. These are partial configuration
 records, not a complete firmware/paired-device/calibration backup. The
 private transaction includes a local board hash and full before/after
 inventory. Do not post unreviewed archives or logs to GitHub.
 
 ## Offline distribution
 
-Download [the versioned installer](dist/DUCO-Gateway-v1.1.4.sh) on a connected
-computer. Copy it to the Pi using your own SSH username/host. The script does
+Download [the versioned installer](dist/DUCO-Gateway-v1.1.5.sh) on a connected
+computer. Transfer it to the Pi through your usual trusted file transfer or local media. Run it locally; no SSH session is required if a local console is available. The script does
 not need Internet access after Python dependencies have been installed.
 
 Fresh installation:
 
 ```sh
-bash DUCO-Gateway-v1.1.4.sh --install
+bash DUCO-Gateway-v1.1.5.sh --install
 ```
 
 Upgrade (first disable control using the **currently installed** version and
 verify AUTO; resolve any pending transactions before upgrading):
 
 ```sh
-bash DUCO-Gateway-v1.1.4.sh
-cd ~/DUCO-Gateway-1.1.4
-bash health.sh
+bash DUCO-Gateway-v1.1.5.sh --upgrade-with-controls
 ```
 
-The installer verifies its embedded archive checksum, refuses to overwrite an
+The optional `--upgrade-with-controls` performs the one-time supervised opt-in
+with an explicit ENABLE prompt after a successful upgrade. No boost starts
+automatically. Without this option, controls remain visible but unavailable
+until enabled. The installer verifies its embedded archive checksum, refuses to overwrite an
 existing extraction directory and defaults to upgrade. Use `--extract-only`
 for inspection without installation or service changes. Built from an explicit
 source allowlist with deterministic timestamps. Build locally using
-`python3 build-bundle.py dist/DUCO-Gateway-v1.1.4.sh`.
+`python3 build-bundle.py dist/DUCO-Gateway-v1.1.5.sh`.
 Use the commit-pinned distribution URL to reproduce a specific release.
 
 ## Local commissioning and higher limits
 
-Ordinary installation and MQTT operation never change persistent DUCO
-parameters. Only the local, supervised commissioning CLI can change
- `FanParaSet 1` (MAX HIGH LEVEL), the two strictly staged setpoints above,
-and request their respective saves. The fan path remains `NodeSaveData 1`;
-the setpoint path uses the experimental local-only `DataSave`. The process
+Ordinary installation does not write DUCO parameters. Only the local,
+supervised commissioning CLI can change `FanParaSet 1` (MAX HIGH LEVEL).
+The two live setpoints and separately authorised global save are available
+in HA; legacy local setpoint commissioning remains separate. The fan path
+remains `NodeSaveData 1`; sensor persistence uses experimental `DataSave`.
+The local process
 checks the supported board and physical identity, core status, AUTO/no
 override and two matching inventories of 45 parameters, saves a private
 transaction before writing, confirms readback, and does not replay a failed
@@ -536,6 +517,17 @@ eight module descriptors reported OK. The transaction was archived; the
 service resumed monitoring with no pending transaction or owned boost.
 The unchanged boot counter is not independent proof of a power cycle.
 CO2 remained at 800 ppm and no CO2 write or functional test was performed.
+In 1.1.5, the HA operational controls were rediscovered and active control
+was successfully enabled. A live humidity change (65% → 70%) was read back
+at 70%; a separate global-save attempt and operator-confirmed physical
+power interruption were followed by permanent confirmation in HA. AUTO,
+override 255, idle regulation and no core error were observed after recovery.
+The periodic SERVICE inventory can be marked stale after a serial session
+change; this is not authority for another write. The live write path has
+its own fresh double-read checks. No new 1.1.5 boost-duration or CO2
+functional test was performed in this confirmation. The local regression
+suite passed 185 tests. These results do not prove an independent power
+cycle or a measured ventilation performance improvement.
 Full HA child-device migration and all entity availability paths have not
 been independently validated.
 Extended duration and recovery paths still require field validation; long high boosts and native mode activation are

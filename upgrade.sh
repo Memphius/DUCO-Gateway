@@ -16,6 +16,10 @@ if [[ -d /var/lib/duco-gateway ]]; then
     exec 9>/var/lib/duco-gateway/commissioning.lock
     flock -n 9 || { echo "STOP: commissioning or control opt-in in progress."; exit 1; }
 fi
+if [[ -e /var/lib/duco-gateway/live-setpoints.json || -L /var/lib/duco-gateway/live-setpoints.json ]]; then
+    echo "STOP: resolve the live service transaction in HA before separate maintenance."; exit 1
+fi
+
 if sudo test -e "$DIR/control-enabled"; then
     echo "STOP: disable active control before upgrading (see README)."; exit 1
 fi

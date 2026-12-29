@@ -11,8 +11,8 @@ FLAG=$DIR/control-enabled
 sudo -v
 [[ $(systemctl show -p User --value "$SERVICE") == "$(id -un)" ]] || {
     echo "STOP: service account does not match."; exit 1; }
-grep -q '^VERSION = "1.1.3"$' "$DIR/gateway.py" || {
-    echo "STOP: installed gateway is not v1.1.3."; exit 1; }
+grep -q '^VERSION = "1.1.5"$' "$DIR/gateway.py" || {
+    echo "STOP: installed gateway is not v1.1.5."; exit 1; }
 [[ -d /var/lib/duco-gateway && -w /var/lib/duco-gateway ]] || {
     echo "STOP: persistent state directory unavailable."; exit 1; }
 exec 9>/var/lib/duco-gateway/commissioning.lock
@@ -38,7 +38,8 @@ if sudo test -e /var/lib/duco-gateway/commissioning/pending.json; then
     echo "STOP: pending commissioning transaction; inspect or restore first."; exit 1
 fi
 echo "Experimental: abrupt Pi power loss or disconnected USB can leave a boost active."
-echo "Only enable for supervised live testing. No boost starts automatically."
+echo "Only enable for supervised live testing. No boost starts automatically.
+SERVICE setpoint edits can now write a verified live setting; persistent save requires separate confirmation in HA."
 if [[ $1 == --enable-high-98 ]]; then
     echo "Up to 98% requires completion of 90% stage and qualified physical airflow/installation verification at the requested limit."
     read -r -p "Type ENABLE HIGH 98 to confirm those conditions: " answer </dev/tty

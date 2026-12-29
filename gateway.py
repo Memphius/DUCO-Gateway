@@ -2,6 +2,8 @@
 """DUCO MQTT bridge with explicitly opted-in, bounded boost control."""
 import json
 import hashlib
+import copy
+import fcntl
 import stat
 from datetime import datetime, timezone
 import tempfile
@@ -16,7 +18,7 @@ import sys
 import threading
 import time
 
-VERSION = "1.1.4"
+VERSION = "1.1.5"
 BASE = "duco/gateway"
 SAFE_COMMANDS = frozenset(("SensorInfo", "FanSpeed", "Network", "SensorCtrlInfo"))
 DIAGNOSTIC_COMMANDS = ("SwVersion", "BoardInfo", "CoreGetError", "Help /all")
@@ -1267,7 +1269,7 @@ SERVICE_SETPOINTS = {
     "humidity": (0, "HUM SETPOINT", 50, 80, 1, 100, 10),
     "co2": (14, "CO2 SETPOINT", 600, 1000, 50, 1, 200),
 }
-SERVICE_ACTIONS = {"service_humidity", "service_co2", "service_cancel"}
+SERVICE_ACTIONS = {"service_humidity", "service_co2", "service_cancel", "service_save_arm", "service_save_confirm", "service_cycle_confirm"}
 SERVICE_PROPOSAL_PATH = Path("/var/lib/duco-gateway/service-proposal.json")
 SERVICE_PENDING = Path("/var/lib/duco-gateway/commissioning/pending.json")
 SERVICE_PROPOSAL_MAX_AGE = 1800
@@ -1379,36 +1381,39 @@ class ServiceInventory:
                 self.collecting_port = link.ser
             self.groups[command] = parse_service_parameters(command, read_command(port, command))
             if len(self.groups) == len(SERVICE_COMMANDS):
-                archived = save_service_snapshot(self.groups, self.path)
-                sensor = self.groups["SensorCtrlParaGet"]
-                fan = self.groups["FanParaGet"]
-                self.snapshot = {
-                    "captured_at": datetime.now(timezone.utc).isoformat(),
-                    "backup_at": archived,
-                    "max_high_level": fan["MAX HIGH LEVEL"],
-                    "max_fan_output": fan["MAX FAN OUT"],
-                    "min_fan_speed_setting": fan["MIN FAN SPEED"],
-                    "auto_calibration": fan["AUTO CALIB"],
-                    "humidity_setpoint": sensor["HUM SETPOINT"] / 100,
-                    "humidity_hysteresis": sensor["HUM HYSTERESIS"] / 100,
-                    "humidity_delta_active": sensor["HUM DELTA ACTIVE"],
-                    "co2_setpoint": sensor["CO2 SETPOINT"],
-                    "co2_hysteresis": sensor["CO2 HYSTERESIS"],
-                    "parameter_count": sum(map(len, self.groups.values())),
-                }
-                self.baseline = inventory_digest(self.groups)
-                self.captured = self.clock()
-                self.captured_identity, self.captured_port = link.identity, link.ser
-                self.next_read = self.captured + SERVICE_INTERVAL
-                self.stale = self.error = False
-                self.abort()
-                LOG.info("Read-only service inventory archived; 45 parameters")
+                self.capture(self.groups, link)
         except (OSError, ValueError, KeyError) as err:
             self.abort()
             self.stale = self.error = True
             self.next_read = self.clock() + 120
             link.close()
             LOG.warning("Read-only service inventory incomplete: %s (%s)%s", command, type(err).__name__, safe_read_detail(err))
+
+    def capture(self, groups, link):
+        archived = save_service_snapshot(groups, self.path)
+        sensor = groups["SensorCtrlParaGet"]
+        fan = groups["FanParaGet"]
+        self.snapshot = {
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "backup_at": archived,
+            "max_high_level": fan["MAX HIGH LEVEL"],
+            "max_fan_output": fan["MAX FAN OUT"],
+            "min_fan_speed_setting": fan["MIN FAN SPEED"],
+            "auto_calibration": fan["AUTO CALIB"],
+            "humidity_setpoint": sensor["HUM SETPOINT"] / 100,
+            "humidity_hysteresis": sensor["HUM HYSTERESIS"] / 100,
+            "humidity_delta_active": sensor["HUM DELTA ACTIVE"],
+            "co2_setpoint": sensor["CO2 SETPOINT"],
+            "co2_hysteresis": sensor["CO2 HYSTERESIS"],
+            "parameter_count": sum(map(len, groups.values())),
+        }
+        self.baseline = inventory_digest(groups)
+        self.captured = self.clock()
+        self.captured_identity, self.captured_port = link.identity, link.ser
+        self.next_read = self.captured + SERVICE_INTERVAL
+        self.stale = self.error = False
+        self.abort()
+        LOG.info("Read-only service inventory archived; 45 parameters")
 
     def state(self):
         if self.snapshot and not self.stale and self.clock() - self.captured <= SERVICE_MAX_AGE:
@@ -1517,12 +1522,413 @@ class ServiceProposal:
             result["status"] = "Geen voorstel"
         return result
 
+LIVE_SERVICE_PATH = Path("/var/lib/duco-gateway/live-setpoints.json")
+LIVE_LOCK = Path("/var/lib/duco-gateway/commissioning.lock")
+LIVE_RETRY_SECONDS = 10
+LIVE_REQUEST_SECONDS = 180
+LIVE_SAVE_WINDOW = 120
+LIVE_SENSOR_GROUP = "SensorCtrlParaGet"
+LIVE_LABELS = {v[1] for v in SERVICE_SETPOINTS.values()}
+LIVE_LAYOUT = (
+    (0, "BOARD", 0, 12, 4, "no"), (1, "RF DLL", 12, 55, 2, "yes"),
+    (2, "RF NL", 2, 76, 1, "no"), (3, "SNSR CTRL", 9, 44, 5, "yes"),
+    (4, "VENTCTRL", 41, 168, 5, "yes"), (5, "DEVPARA", 43, 324, 5, "no"),
+    (6, "FAN CALIB", 42, 20, 1, "yes"), (7, "FAN CTRL", 44, 10, 5, "yes"),
+)
+
+def live_groups_valid(groups):
+    return (isinstance(groups, dict) and set(groups) == set(SERVICE_COMMANDS)
+            and all(isinstance(groups[cmd], dict)
+                    and set(groups[cmd]) == set(SERVICE_LABELS[cmd])
+                    and all(type(v) is int and -32768 <= v <= 65535
+                            for v in groups[cmd].values()) for cmd in SERVICE_COMMANDS))
+
+def live_only_setpoints(a, b):
+    return all(a[cmd][label] == b[cmd][label]
+               for cmd in SERVICE_COMMANDS for label in SERVICE_LABELS[cmd]
+               if cmd != LIVE_SENSOR_GROUP or label not in LIVE_LABELS)
+
+def live_storage_ok(raw):
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if (len(lines) != 13 or lines[0].lower() != "datainfo"
+            or lines[1] != "[DATAMNGR] INFO (sw14033 - v1 - OK)"
+            or [v.strip() for v in lines[2].split("|")] !=
+               ["idx","name","mid","size","ver","l2d","state"]
+            or lines[-2:] != ["Use: 8/8", ">"]):
+        raise ValueError("Unexpected storage layout")
+    rows = []
+    for line in lines[3:-2]:
+        fields = [v.strip() for v in line.split("|")]
+        if len(fields) != 7 or fields[-1] != "OK" or not all(
+                re.fullmatch(r"[0-9]+", fields[i]) for i in (0,2,3,4)):
+            raise ValueError("Storage module not healthy")
+        rows.append((int(fields[0]),fields[1],int(fields[2]),int(fields[3]),int(fields[4]),fields[5]))
+    if tuple(rows) != LIVE_LAYOUT:
+        raise ValueError("Unexpected storage layout")
+
+class LiveSetpoints:
+    """One explicit, session-bound HA edit; never automatically replay writes.
+
+    A volatile change is verified from two full reads. A separate two-action
+    global save is optional; power-cycle verification is operator-confirmed.
+    The existing commissioning journal always takes precedence.
+    """
+    def __init__(self, path=LIVE_SERVICE_PATH, pending=SERVICE_PENDING,
+                 legacy=SERVICE_PROPOSAL_PATH, lock=LIVE_LOCK, clock=time.monotonic):
+        self.path, self.pending, self.legacy, self.lock = map(Path,(path,pending,legacy,lock))
+        self.clock = clock
+        self.message = "Geen wijziging"
+        self.request = None
+        self.arm = None
+        self.retry_at = 0
+        self.recheck_at = 0
+        self.checked = False
+        self.record = None
+        self.bad_record = False
+        try:
+            if self.path.is_symlink() or self.path.exists():
+                if self.path.is_symlink() or self.path.stat().st_mode & 0o077:
+                    raise ValueError("Unsafe journal")
+                self.record = json.loads(self.path.read_text())
+                self.validate(self.record)
+                self.message = "Vorige wijziging wordt opnieuw uitgelezen; geen automatische schrijfopdracht"
+        except (OSError,ValueError,TypeError,KeyError):
+            self.record = None
+            self.bad_record = True
+            self.message = "Ongeldig servicejournaal; lokale servicecontrole vereist"
+
+    @staticmethod
+    def validate(record):
+        if (not isinstance(record,dict) or set(record) !=
+            {"version","identity","phase","initial","before","expected"}
+            or type(record["version"]) is not int or record["version"] != 1
+            or record["phase"] not in ("ram_intent","ram_verified","save_intent")
+            or not isinstance(record["identity"],str)
+            or not re.fullmatch("[a-f0-9]{64}",record["identity"])
+            or not all(live_groups_valid(record[k]) for k in ("initial","before","expected"))
+            or not live_only_setpoints(record["initial"],record["before"])
+            or not live_only_setpoints(record["initial"],record["expected"])):
+            raise ValueError("Invalid live journal")
+
+    def sync_dir(self):
+        fd = os.open(self.path.parent,os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def store(self, record):
+        self.validate(record)
+        fd,tmp = tempfile.mkstemp(prefix=".live-",dir=self.path.parent)
+        try:
+            with os.fdopen(fd,"w",encoding="utf-8") as file:
+                json.dump(record,file,sort_keys=True)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(tmp,self.path)
+            self.record = record
+            self.checked = False
+            self.sync_dir()
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def clear(self, result):
+        # The inventory already archives the actual observed settings.
+        self.path.unlink(missing_ok=True)
+        self.sync_dir()
+        self.record = None
+        self.checked = True
+        self.message = result
+
+    def blocking(self):
+        return (self.bad_record or self.pending.exists()
+                or bool(self.record and (self.record["phase"] != "ram_verified" or not self.checked)))
+
+    def available(self, enabled, owned, data):
+        # Stale inventory is NOT sufficient for a write, but can accept an
+        # explicit request. The fresh double inventory is done before writing.
+        return (enabled and not owned and not self.blocking() and bool(data)
+                and data.get("mode") == "AUTO" and data.get("override_raw") == 255
+                and data.get("countdown") == 0 and self.request is None)
+
+    def state(self, inventory, enabled):
+        snap = inventory.snapshot or {}
+        msg = self.message
+        if self.pending.exists():
+            msg = "Eerder lokaal serviceherstel nodig; geen write"
+        elif not enabled and not self.record and not self.bad_record:
+            msg = "Bediening uitgeschakeld; alleen uitlezen"
+        elif self.request is not None:
+            msg = "Wijziging aangevraagd; veilige actuele uitlezing wordt gecontroleerd"
+        elif self.arm and self.clock() > self.arm[1]:
+            self.arm = None
+            self.message = msg = "Opslagbevestiging verlopen; niets opgeslagen"
+        elif self.legacy.exists() and not self.record and msg == "Geen wijziging":
+            msg = "Oud voorstel niet uitgevoerd; voer nieuwe waarde in of wis voorstel"
+        return {"humidity":snap.get("humidity_setpoint"),"co2":snap.get("co2_setpoint"),"status":msg}
+
+    def command(self,name,value,enabled,owned,data,epoch,permitted):
+        if self.pending.exists() or self.bad_record or not permitted():
+            self.message = "Serviceherstel nodig of verbinding gewijzigd"
+            return
+        if name == "service_cancel" and value == "CANCEL":
+            self.request = self.arm = None
+            self.legacy.unlink(missing_ok=True)
+            self.message = ("Aanvraag gewist; actuele DUCO-instelling niet gewijzigd"
+                            if not self.record else "Aanvraag gewist; eerdere wijziging blijft onveranderd")
+            return
+        if not enabled or owned or not data or data.get("mode") != "AUTO" or data.get("override_raw") != 255 or data.get("countdown") != 0:
+            self.message = "Niet uitgevoerd: bediening uit of DUCO niet in vrije AUTO"
+            return
+        if name in ("service_humidity","service_co2"):
+            if self.blocking():
+                self.message = "Eerdere wijziging nog niet geverifieerd; hercontrole volgt"
+                return
+            key = name.removeprefix("service_")
+            try:
+                target = service_raw_value(key,value)
+            except ValueError:
+                self.message = "Voorgestelde waarde buiten toegestane grenzen"
+                return
+            self.arm = None
+            self.request = (key,target,epoch,self.clock()+LIVE_REQUEST_SECONDS)
+            self.retry_at = 0
+            self.message = "Wijziging aangevraagd"
+            return
+        if name == "service_save_arm" and value == "ARM":
+            if self.record and self.checked and self.record["phase"] == "ram_verified" and self.request is None:
+                self.arm = (epoch,self.clock()+LIVE_SAVE_WINDOW,inventory_digest(self.record["expected"]))
+                self.message = "Globale opslag voorbereid: bevestig binnen 120 s alleen als geen andere DUCO-wijzigingen openstaan"
+            else:
+                self.message = "Geen gecontroleerde live wijziging om op te slaan"
+        elif name == "service_save_confirm" and value == "SAVE":
+            if (self.arm and self.record and self.checked and self.record["phase"] == "ram_verified"
+                and self.arm[0] == epoch and self.clock() <= self.arm[1]
+                and self.arm[2] == inventory_digest(self.record["expected"]) and self.request is None):
+                deadline = self.arm[1]
+                self.arm = None
+                self.request = ("save",None,epoch,deadline)
+                self.retry_at = 0
+            else:
+                self.message = "Opslag niet voorbereid of bevestiging verlopen; niets opgeslagen"
+        elif name == "service_cycle_confirm" and value == "CYCLE":
+            if self.record and self.record["phase"] == "save_intent":
+                self.request = ("cycle",None,epoch,self.clock()+LIVE_REQUEST_SECONDS)
+                self.retry_at = 0
+            else:
+                self.message = "Geen openstaande permanente opslag"
+
+    @staticmethod
+    def idle(link, identity=None):
+        if not link.compatible() or (identity is not None and link.identity != identity):
+            raise ValueError("Unsupported or changed board")
+        if parse_diagnostic("CoreGetError",read_command(link.open(),"CoreGetError")) != {"core_status":"no_error"}:
+            raise ValueError("Core status not healthy")
+        box = link.box()
+        if box["stat"].upper() != "AUTO" or int(box["ovrl"]) != 255 or int(box["cntdwn"]) != 0:
+            raise ValueError("Not idle AUTO")
+
+    @classmethod
+    def fresh(cls,link,identity=None):
+        cls.idle(link,identity)
+        identity,port = link.identity,link.ser
+        def read():
+            return {cmd:parse_service_parameters(cmd,read_command(link.open(),cmd))
+                    for cmd in SERVICE_COMMANDS}
+        a,b = read(),read()
+        if a != b or port is not link.ser:
+            raise ValueError("Settings inconsistent")
+        cls.idle(link,identity)
+        if port is not link.ser:
+            raise ValueError("Serial changed")
+        return b
+
+    @staticmethod
+    def write_once(link,command):
+        # Only the allowlisted field or the separately authorized global save.
+        if command != "DataSave":
+            match = re.fullmatch(r"SensorCtrlParaSet (0|14) ([0-9]+)",command)
+            if not match:
+                raise ValueError("Write not allowlisted")
+            key = "humidity" if match[1] == "0" else "co2"
+            factor = SERVICE_SETPOINTS[key][5]
+            raw_value = int(match[2])
+            if raw_value % factor or service_raw_value(key,str(raw_value//factor)) != raw_value:
+                raise ValueError("Write outside policy")
+        if STOP.is_set():
+            raise InterruptedError("Stopping")
+        raw = exchange(link.open(),command,char_delay=0.012,timeout=15)
+        result = [line.strip().lower() for line in raw.splitlines()
+                  if line.strip().lower() not in ("",">",command.lower())]
+        if command == "DataSave":
+            result = [v for v in result if not re.fullmatch(r"\[datamngr\] save - crc 0x[0-9a-f]{1,8}",v)]
+        if result != ["done"]:
+            raise ValueError("Write acknowledgement uncertain")
+
+    def reconcile(self,groups,inventory,link,cycle=False):
+        r = self.record
+        inventory.capture(groups,link)
+        if not r:
+            return
+        if link.identity != r["identity"]:
+            raise ValueError("Different board")
+        if r["phase"] == "save_intent":
+            self.checked = True
+            if cycle:
+                if groups == r["expected"]:
+                    self.clear("Permanent bevestigd na opgegeven DUCO-spanningscyclus")
+                elif groups == r["initial"]:
+                    self.clear("Oude waarden na opgegeven spanningscyclus; opslag niet gelukt")
+                else:
+                    self.checked = False
+                    self.message = "Afwijkende waarden na spanningscyclus; servicecontrole nodig"
+            else:
+                self.message = "Opslagpoging geregistreerd; bevestig echte DUCO-spanningscyclus in HA"
+            return
+        if groups == r["expected"]:
+            if groups == r["initial"]:
+                self.clear("Werkelijke waarden bevestigd; terug op uitgangswaarden")
+            else:
+                if r["phase"] != "ram_verified":
+                    self.store(dict(r,phase="ram_verified"))
+                self.checked = True
+                self.message = "Actuele DUCO-instelling bevestigd; permanente opslag nog niet bewezen"
+        elif groups == r["initial"]:
+            self.clear("Uitgangswaarden bevestigd; geen nieuwe instelling actief")
+        elif r["phase"] == "ram_intent" and groups == r["before"]:
+            self.store(dict(r,phase="ram_verified",expected=r["before"]))
+            self.checked = True
+            self.message = "Nieuwe instelling niet overgenomen; vorige live waarden bevestigd"
+        else:
+            self.checked = False
+            self.message = "Onverwachte configuratie; geen volgende schrijfopdracht"
+
+    def tick(self,link,inventory,enabled,owned,data,epoch,online):
+        """One bounded attempt; reads may retry, hardware writes never replay."""
+        now = self.clock()
+        if self.request and (not online() or self.request[2]!=epoch or now>self.request[3]):
+            self.request = None
+            self.message = "Aanvraag verlopen/verbinding gewijzigd; niets opnieuw verstuurd"
+        if self.arm and (not online() or self.arm[0]!=epoch or now>self.arm[1]):
+            self.arm = None
+        if self.pending.exists() or self.bad_record or owned or not data or data.get("mode")!="AUTO" or data.get("override_raw")!=255 or data.get("countdown")!=0:
+            return False
+        if (self.record and self.checked and self.record["phase"] == "ram_verified"
+                and not inventory.stale and inventory.captured_identity == self.record["identity"]
+                and inventory.baseline != inventory_digest(self.record["expected"])):
+            self.checked = False
+        request = self.request if enabled and online() and now >= self.retry_at else None
+        check = self.record and not self.checked and now >= self.recheck_at
+        if not request and not check:
+            return False
+        fd = None
+        wrote = False
+        try:
+            fd = os.open(self.lock,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.retry_at = self.recheck_at = self.clock()+LIVE_RETRY_SECONDS
+                return False
+            identity = self.record["identity"] if self.record else None
+            groups = self.fresh(link,identity)
+            if not request:
+                self.reconcile(groups,inventory,link)
+                self.recheck_at = self.clock()+30
+                return True
+            key,target,gen,deadline = request
+            if key == "cycle":
+                if self.record and self.record["phase"]=="save_intent":
+                    live_storage_ok(exchange(link.open(),"DataInfo"))
+                    if STOP.is_set() or self.clock()>deadline or not online():
+                        self.request=None
+                        return True
+                    self.reconcile(groups,inventory,link,cycle=True)
+                self.request=None
+                return True
+            if self.record and (self.record["phase"]!="ram_verified"
+                                or groups!=self.record["expected"]):
+                self.request = None
+                self.reconcile(groups,inventory,link)
+                return True
+            if key == "save":
+                if not self.record or not self.checked or groups!=self.record["expected"]:
+                    raise ValueError("Save context changed")
+                live_storage_ok(exchange(link.open(),"DataInfo"))
+                self.idle(link,identity)
+                command="DataSave"
+                record=dict(self.record,phase="save_intent")
+            else:
+                index,label,_,_,_,factor,delta = SERVICE_SETPOINTS[key]
+                before=groups[LIVE_SENSOR_GROUP][label]
+                if target==before:
+                    self.request=None
+                    inventory.capture(groups,link)
+                    self.message="Werkelijke instelling is al gelijk"
+                    return True
+                if abs(target-before)>delta*factor:
+                    self.request=None
+                    self.message=f"Geweigerd: wijzig maximaal {delta} per stap"
+                    inventory.capture(groups,link)
+                    return True
+                expected=copy.deepcopy(groups);expected[LIVE_SENSOR_GROUP][label]=target
+                record={"version":1,"identity":link.identity,"phase":"ram_intent",
+                        "initial":self.record["initial"] if self.record else groups,
+                        "before":groups,"expected":expected}
+                command=f"SensorCtrlParaSet {index} {target}"
+            if STOP.is_set() or self.clock()>deadline or not online():
+                self.request=None
+                self.message="Aanvraag verlopen of verbinding gewijzigd; niets geschreven"
+                return True
+            # The journal is durable before issuing exactly one write.
+            save_service_snapshot(groups,inventory.path)
+            self.store(record)
+            self.checked=False
+            self.request=None
+            self.legacy.unlink(missing_ok=True)
+            if STOP.is_set() or self.clock()>deadline or not online():
+                self.message="Verbinding gewijzigd voor schrijfopdracht; alleen hercontrole"
+                self.recheck_at=0
+                return True
+            wrote=True
+            try:
+                self.write_once(link,command)
+            except (OSError,ValueError,RuntimeError):
+                link.close()
+                self.message="Schrijfbevestiging onzeker; alleen uitlezing wordt herhaald"
+            # Never reissue a lost write. Reacquire identity and compare all settings.
+            if not STOP.is_set():
+                after=self.fresh(link,record["identity"])
+                self.reconcile(after,inventory,link)
+            return True
+        except (OSError,ValueError,KeyError,TypeError,RuntimeError) as err:
+            link.close()
+            inventory.invalidate()
+            if wrote:
+                self.request=None
+                self.checked=False
+                self.message="Schrijfopdracht mogelijk uitgevoerd; automatische uitleescontrole volgt"
+            elif request:
+                self.retry_at=self.clock()+LIVE_RETRY_SECONDS
+                self.message="Actuele uitlezing nog niet betrouwbaar; nieuwe uitleespoging volgt"
+            else:
+                self.checked=False
+                self.message="Servicecontrole onvolledig; nieuwe uitleespoging volgt"
+            self.recheck_at=self.clock()+LIVE_RETRY_SECONDS
+            LOG.warning("Live service verification: %s",type(err).__name__)
+            return True
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
 def service_proposal_payloads():
     common = {"device":service_device(), "entity_category":"config",
               "availability_mode":"all",
               "availability":[{"topic":BASE+"/availability"},
                               {"topic":SERVICE_BASE+"/proposal/availability"}]}
-    for key, label, unit in (("humidity","Vochtsetpoint voorstel","%"),("co2","CO2 setpoint voorstel","ppm")):
+    for key, label, unit in (("humidity","Vochtsetpoint (live)","%"),("co2","CO2 setpoint (experimenteel, live)","ppm")):
         _, _, lo, hi, step, _, _ = SERVICE_SETPOINTS[key]
         yield f"homeassistant/number/duco_gateway/service_proposal_{key}/config", {
             **common, "name":label, "unique_id":"duco_gateway_service_proposal_"+key,
@@ -1532,9 +1938,19 @@ def service_proposal_payloads():
     # Cancel remains available during stale inventory, never changes firmware.
     yield "homeassistant/button/duco_gateway/service_proposal_cancel/config", {
         "device":service_device(),"entity_category":"config",
-        "name":"Wis SERVICE voorstel","unique_id":"duco_gateway_service_proposal_cancel",
+        "name":"Annuleer SERVICE aanvraag","unique_id":"duco_gateway_service_proposal_cancel",
         "availability_topic":BASE+"/availability","command_topic":SERVICE_BASE+"/proposal/set/cancel",
         "payload_press":"CANCEL","retain":False,"qos":0}
+    for key,label,payload in (
+        ("save_arm","Bereid globale DUCO-opslag voor","ARM"),
+        ("save_confirm","Bevestig globale opslag (alle DUCO-data)","SAVE"),
+        ("cycle_confirm","Bevestig uitgevoerde DUCO-spanningscyclus","CYCLE")):
+        yield f"homeassistant/button/duco_gateway/service_{key}/config", {
+            "device":service_device(),"entity_category":"config",
+            "name":label,"unique_id":"duco_gateway_service_"+key,
+            "availability_topic":BASE+"/availability",
+            "command_topic":SERVICE_BASE+"/proposal/set/"+key,
+            "payload_press":payload,"retain":False,"qos":0}
     yield "homeassistant/sensor/duco_gateway/service_proposal_status/config", {
         "device":service_device(),"entity_category":"diagnostic",
         "name":"SERVICE wijzigingsstatus","unique_id":"duco_gateway_service_proposal_status",
@@ -1573,7 +1989,7 @@ def run(cfg):
     link = SerialLink(cfg["serial"], ceiling=ceiling)
     control = Controller(link, Marker(), enabled, settings=PresetSettings(PROFILE_SETTINGS_PATH))
     inventory = ServiceInventory()
-    proposals = ServiceProposal()
+    proposals = LiveSetpoints()
     # Try recovery even if initializing MQTT fails (e.g. invalid broker config).
     control.check_deadline(False, 0)
     client = make_client("duco-gateway-v1")
@@ -1655,9 +2071,11 @@ def run(cfg):
                     try:
                         publish(BASE + "/availability", "offline", True)
                         publish(CONTROL_BASE + "/availability", "offline", True)
+                        publish(SERVICE_BASE + "/proposal/availability", "offline", True)
                         for topic, config in (*discovery_payloads(), *diagnostic_payloads(), *control_sensors(), *control_payloads(control.maximum or 60), *service_payloads(), *service_proposal_payloads()):
-                            is_control = (config.get("command_topic") or "").startswith(CONTROL_BASE + "/set/")
-                            publish(topic, json.dumps(config, ensure_ascii=False) if enabled or not is_control else "", True)
+                            # Keep the controls discoverable even if disabled.
+                            # Only availability and the root-owned opt-in authorize use.
+                            publish(topic, json.dumps(config, ensure_ascii=False), True)
                     except Exception:
                         need_discovery.set()
                         raise
@@ -1726,8 +2144,9 @@ def run(cfg):
                             ((name == "auto" and value == "AUTO" and control.owned) or
                              (announced and data is not None and not need_discovery.is_set()))):
                         if name in SERVICE_ACTIONS:
-                            proposals.command(name, value, inventory, link, control.owned, same_session)
-                        elif enabled or (name == "auto" and control.owned):
+                            proposals.command(name, value, enabled, control.owned, data, generation, same_session)
+                            publish(SERVICE_BASE + "/proposal/state", json.dumps(proposals.state(inventory,enabled)))
+                        elif (enabled and not proposals.blocking() and proposals.request is None) or (name == "auto" and control.owned):
                             control.command(name, value, generation, same_session)
                         if name in ("start", "auto", "preset"):
                             inventory.abort()
@@ -1736,17 +2155,25 @@ def run(cfg):
                         control.last_result = "Niet uitgevoerd: opdracht verouderd of verbinding niet gereed"
 
                 control.check_deadline(*inbox.session())
+                if (not inbox.items and proposals.tick(link,inventory,enabled,control.owned,data,epoch,
+                        lambda: inbox.session() == (True,epoch) and not STOP.is_set())):
+                    next_control_state = next_measure = 0
+                    if inbox.session() == (True,epoch) and not need_discovery.is_set():
+                        publish(SERVICE_BASE + "/state", json.dumps(inventory.display_state()))
+                    if link.ser is None:
+                        control.verified = False
+                        next_verify = next_diag = 0
                 if online and not need_discovery.is_set():
-                    available = "online" if enabled and control.verified and control.maximum is not None and announced and control.status in ("idle", "boost") else "offline"
+                    available = "online" if enabled and control.verified and control.maximum is not None and announced and control.status in ("idle", "boost") and not proposals.blocking() and proposals.request is None else "offline"
                     if available != last_control_avail:
                         publish(CONTROL_BASE + "/availability", available, True)
                         last_control_avail = available
                     # State updates on demand / active timer, with no broker queue.
                     if item or now >= next_control_state:
                         publish(CONTROL_BASE + "/state", json.dumps(control.state()))
-                        publish(SERVICE_BASE + "/proposal/state", json.dumps(proposals.state(inventory)))
+                        publish(SERVICE_BASE + "/proposal/state", json.dumps(proposals.state(inventory,enabled)))
                         publish(SERVICE_BASE + "/proposal/availability",
-                                "online" if proposals.available(inventory, link, control.owned) and announced else "offline")
+                                "online" if proposals.available(enabled,control.owned,data) and announced else "offline",True)
                         next_control_state = now + (5 if control.owned else 25)
                 # Prioritize the six profile fields over optional diagnostics.
                 # A useful serial reconnect is due immediately; optional Help
@@ -1785,6 +2212,7 @@ def run(cfg):
         if inbox.session()[0]:
             try:
                 publish(CONTROL_BASE + "/availability", "offline", True)
+                publish(SERVICE_BASE + "/proposal/availability", "offline", True)
                 publish(BASE + "/availability", "offline", True)
             except Exception:
                 pass

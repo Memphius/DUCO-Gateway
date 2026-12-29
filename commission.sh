@@ -17,6 +17,10 @@ systemctl is-active --quiet "$SERVICE"
 # Serialize maintenance commands. The serial port also has exclusive access.
 exec 9>/var/lib/duco-gateway/commissioning.lock
 flock -n 9 || { echo "STOP: another commissioning operation is active."; exit 1; }
+if [[ -e /var/lib/duco-gateway/live-setpoints.json || -L /var/lib/duco-gateway/live-setpoints.json ]]; then
+    echo "STOP: resolve the live service transaction in HA before separate maintenance."; exit 1
+fi
+
 restart() {
     rc=$?
     trap - EXIT INT TERM

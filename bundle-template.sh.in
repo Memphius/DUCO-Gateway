@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# DUCO Gateway v1.1.4 — self-contained offline installer.
+# DUCO Gateway v1.1.5 — self-contained offline installer.
 # Default: upgrade existing service, with active control disabled.
 set -euo pipefail
 umask 077
 [[ $(id -u) != 0 ]] || { echo "Run as your regular Pi account, not root."; exit 1; }
-[[ $# -le 1 ]] || { echo "Usage: bash $0 [--extract-only|--install]"; exit 1; }
+[[ $# -le 1 ]] || { echo "Usage: bash $0 [--extract-only|--install|--upgrade-with-controls]"; exit 1; }
 action=${1:---upgrade}
 case "$action" in
-    --upgrade|--extract-only|--install) ;;
-    *) echo "Usage: bash $0 [--extract-only|--install]"; exit 1 ;;
+    --upgrade|--extract-only|--install|--upgrade-with-controls) ;;
+    *) echo "Usage: bash $0 [--extract-only|--install|--upgrade-with-controls]"; exit 1 ;;
 esac
-dest="$HOME/DUCO-Gateway-1.1.4"
+dest="$HOME/DUCO-Gateway-1.1.5"
 if [[ -e "$dest" || -L "$dest" ]]; then
     echo "STOP: $dest already exists. No files overwritten."
     echo "Use the existing directory and run bash upgrade.sh or bash enable-control.sh --enable as appropriate."
@@ -30,6 +30,11 @@ cd "$dest"
 if [[ $action == --install ]]; then bash install.sh; else bash upgrade.sh; fi
 echo
 echo "Upgrade/install complete. Read-only by default."
+if [[ $action == --upgrade-with-controls ]]; then
+    bash enable-control.sh --enable
+    echo "One-time control opt-in completed; use the HA device for normal control and SERVICE."
+    exit 0
+fi
 echo "For local commissioning: cd $dest && bash commission.sh --inspect"
 echo "To opt into supervised experimental boost control:"
 echo "cd $dest && bash enable-control.sh --enable"
