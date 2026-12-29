@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Read-only local health report; no serial, MQTT or configuration writes.
+set -euo pipefail
+DIR=/opt/duco-gateway
+SERVICE=duco-gateway.service
+STATE=/var/lib/duco-gateway
+printf 'Installed code: '
+/usr/bin/python3 "$DIR/gateway.py" --version
+printf 'Enabled: '; systemctl is-enabled "$SERVICE" || true
+printf 'Active: '; systemctl is-active "$SERVICE" || true
+systemctl show "$SERVICE" -p MainPID -p NRestarts -p ActiveEnterTimestamp
+for path in "$DIR/control-enabled" "$STATE/owned-boost.json" "$STATE/commissioning/pending.json"; do
+    if [[ -e "$path" ]]; then printf '%s: present\n' "$(basename "$path")"
+    else printf '%s: absent\n' "$(basename "$path")"; fi
+done
+invocation=$(systemctl show -p InvocationID --value "$SERVICE")
+if [[ -n "$invocation" && "$invocation" != 00000000000000000000000000000000 ]]; then
+    sudo journalctl "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat -n 100 |
+        grep -E '^(INFO|WARNING|ERROR) (MQTT verbonden|Geldige DUCO meting|Control ready|Boost preflight|Verified boost|Owned override released|AUTO recovery pending|Serial read retry|Meetcyclus overgeslagen|Read-only service inventory)' |
+        tail -n 25 || true
+fi
+echo 'Verify fresh Home Assistant telemetry; a running service alone is not proof.'
