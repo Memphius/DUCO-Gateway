@@ -13,7 +13,7 @@ NETWORK = ('network\r  --- start list ---\r'
 CONTROL = 'sensorctrlinfo\r  Hum output req : 10 [%]\r  Co2 output req : 0 [%]\r  \r> '
 SAMPLE = (SENSOR, FAN, NETWORK, CONTROL)
 EXPECTED = dict(humidity=47.32, temperature=18.8, fan_rpm=349, fan_rpm_filtered=348,
-                target_percent=10, humidity_request=10, mode='AUTO', countdown=0)
+                target_percent=10, humidity_request=10, mode='AUTO', countdown=0, override_raw=255)
 
 
 class FakeSerial:
@@ -97,7 +97,7 @@ class ParserTests(unittest.TestCase):
     def test_discovery_matches_state(self):
         messages = dict(gateway.discovery_payloads())
         self.assertEqual(len(messages), 8)
-        self.assertEqual(set(gateway.SENSORS), set(EXPECTED))
+        self.assertEqual(set(gateway.SENSORS), set(EXPECTED) - {'override_raw'})
         ids = set()
         for topic, payload in messages.items():
             json.dumps(payload)
@@ -113,3 +113,41 @@ class ParserTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class FrameHardeningTests(unittest.TestCase):
+    @patch('gateway.time.sleep')
+    def test_leading_prompt_and_echo(self, _sleep):
+        reply = ('\r> ' + SENSOR).encode('ascii', 'replace')
+        fake = FakeSerial(reply)
+        self.assertIn('sensorinfo', gateway.read_command(fake, 'SensorInfo'))
+        self.assertEqual(fake.writes, b'SensorInfo\r\n')
+
+    @patch('gateway.time.sleep')
+    def test_fragmented_leading_prompt(self, _sleep):
+        class ChunkSerial(FakeSerial):
+            def read(self, n):
+                return super().read(min(n, 3))
+        fake = ChunkSerial(('\r> \r' + SENSOR).encode('ascii', 'replace'))
+        self.assertIn('sensorinfo', gateway.read_command(fake, 'SensorInfo'))
+
+    @patch('gateway.time.sleep')
+    def test_stale_prefix_and_duplicate_echo_rejected(self, _sleep):
+        for raw in ('fanspeed\rDone\r> \r' + SENSOR,
+                    'sensorinfo\r' + SENSOR):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                gateway.read_command(FakeSerial(raw.encode('ascii', 'replace')), 'SensorInfo')
+
+    @patch('gateway.time.sleep')
+    def test_short_write_is_not_replayed(self, _sleep):
+        fake = FakeSerial(b'')
+        fake.write = unittest.mock.Mock(return_value=0)
+        with self.assertRaises(OSError):
+            gateway.read_command(fake, 'SensorInfo')
+        fake.write.assert_called_once_with(b'S')
+
+class SafeReadDetailTests(unittest.TestCase):
+    def test_allowlisted_timeout_detail_only(self):
+        self.assertEqual(gateway.safe_read_detail(TimeoutError('FanParaGet: incomplete prompt (37 bytes)')),
+                         ' (FanParaGet: incomplete prompt (37 bytes))')
+        self.assertEqual(gateway.safe_read_detail(TimeoutError('private raw serial data')), '')
+        self.assertEqual(gateway.safe_read_detail(ValueError('FanParaGet: incomplete prompt (37 bytes)')), '')

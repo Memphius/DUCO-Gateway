@@ -1,0 +1,107 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+import gateway
+from test_gateway import EXPECTED, FakeSerial
+
+FAN = """fanparaget
+ 0. AUTO CALIB       : ON (1)
+ 1. MAX HIGH LEVEL   : 62 [%]
+ 2. MIN FAN SPEED    : 400 [rpm]
+ 3. MAX FAN OUT      : 100 [%]
+ 4. CALIB ON MAN2    : FALSE (0)
+ 5. GROUND BOUND     : TRUE (1)
+ 6. HEAD COUNT       : 4 [ppl]
+ 7. FAN CURVE        : 1 [0-1]
+ Done
+> """
+SENSOR_VALUES = (7000, 0, 0, 15, 2, 4, 6, 12, 24, 300, 300, 400, 600, 800,
+                 800, 0, 1, 120, 160, 40, 160, 180, 220, 240, 300, 0, 20, 40, 4, 30, 2, 100)
+def frame(command, vals):
+    return command.lower() + "\r" + "\r".join(
+        f" {i}. {label} : {val}" for i, (label, val) in enumerate(zip(gateway.SERVICE_LABELS[command], vals))
+    ) + "\rDone\r> "
+SENSOR = frame("SensorCtrlParaGet", SENSOR_VALUES).replace("7000", "7000 [.01%]", 1).replace("HUM DELTA ACTIVE : 0", "HUM DELTA ACTIVE : 0 (FALSE)")
+VENT = frame("VentCtrlParaGet", (10, 1, 160, 240, 20)).replace("CTRL TEMP LOW : 160", "CTRL TEMP LOW : 160 [.1�C]")
+DIAG = dict(firmware="14033.5.4.0", board="DUCO BMB-BASIC 2V3", core_status="no_error")
+class InventoryTests(unittest.TestCase):
+    def setUp(self):
+        gateway.STOP.clear()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "inventory"
+        self.t = 10
+        self.inv = gateway.ServiceInventory(self.path, lambda: self.t)
+        self.link = Mock()
+    def test_strict_fan(self):
+        params = gateway.parse_service_parameters("FanParaGet", FAN)
+        self.assertEqual(params["MAX HIGH LEVEL"], 62)
+        self.assertEqual(params["MAX FAN OUT"], 100)
+        self.assertEqual(len(params), 8)
+        for reply in (FAN.replace(" 7. FAN CURVE        : 1 [0-1]", ""),
+                      FAN.replace("62 [%]", "162 [%]"),
+                      FAN.replace("MAX HIGH LEVEL", "OTHER PARAM"),
+                      FAN.replace("2. MIN FAN SPEED", "1. MIN FAN SPEED")):
+            with self.assertRaises(ValueError):
+                gateway.parse_service_parameters("FanParaGet", reply)
+    def test_three_groups(self):
+        with patch("gateway.read_command", side_effect=[FAN, SENSOR, VENT]) as read:
+            self.inv.step(self.link, EXPECTED, DIAG, False)
+            self.assertIsNone(self.inv.state())
+            self.inv.step(self.link, EXPECTED, DIAG, False)
+            self.inv.step(self.link, EXPECTED, DIAG, False)
+            self.assertEqual([call.args[1] for call in read.call_args_list], list(gateway.SERVICE_COMMANDS))
+        self.assertEqual(self.inv.state()["parameter_count"], 45)
+        self.assertEqual(self.inv.state()["humidity_setpoint"], 70)
+        files = list(self.path.glob("*.json"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+        content = json.loads(files[0].read_text())
+        self.assertEqual(content["groups"]["FanParaGet"]["MAX HIGH LEVEL"], 62)
+        self.assertEqual(gateway.save_service_snapshot(content["groups"], self.path), content["captured_at"])
+        self.assertEqual(len(list(self.path.glob("*.json"))), 1)
+        content["groups"]["FanParaGet"]["MAX HIGH LEVEL"] = 80
+        gateway.save_service_snapshot(content["groups"], self.path)
+        self.assertEqual(len(list(self.path.glob("*.json"))), 2)
+        self.assertEqual(json.loads(files[0].read_text())["groups"]["FanParaGet"]["MAX HIGH LEVEL"], 62)
+        self.t += gateway.SERVICE_MAX_AGE + 1
+        self.assertIsNone(self.inv.state())
+    def test_busy_or_unverified_skips(self):
+        with patch("gateway.read_command") as read:
+            for data, diag, busy in (
+                 (EXPECTED, DIAG, True), (dict(EXPECTED, override_raw=40), DIAG, False),
+                 (EXPECTED, {}, False), (dict(EXPECTED, countdown=30), DIAG, False)):
+                self.inv.step(self.link, data, diag, busy)
+            read.assert_not_called()
+        self.assertFalse(self.path.exists())
+    def test_incomplete_no_backup(self):
+        with patch("gateway.read_command", side_effect=[FAN, TimeoutError()]):
+            self.inv.step(self.link, EXPECTED, DIAG, False)
+            self.inv.step(self.link, EXPECTED, DIAG, False)
+        self.assertIsNone(self.inv.state())
+        self.assertFalse(self.path.exists())
+        self.link.close.assert_called_once()
+    def test_interrupted_partial_discarded(self):
+        with patch("gateway.read_command", return_value=FAN) as read:
+            self.inv.step(self.link, EXPECTED, DIAG, False)
+            self.inv.step(self.link, EXPECTED, DIAG, True)
+            self.inv.step(self.link, EXPECTED, DIAG, False)
+        self.assertEqual([c.args[1] for c in read.call_args_list], ["FanParaGet", "FanParaGet"])
+    @patch("gateway.time.sleep")
+    def test_read_only_and_discovery(self, _sleep):
+        fake = FakeSerial(FAN.replace("\n", "\r").encode())
+        gateway.read_command(fake, "FanParaGet")
+        self.assertEqual(fake.writes, b"FanParaGet\r\n")
+        for cmd in ("FanParaSet 1 80", "FanCalibStart", "DataSave"):
+            with self.assertRaises(ValueError):
+                gateway.read_command(fake, cmd)
+        discovery = dict(gateway.service_payloads())
+        self.assertEqual(len(discovery), 9)
+        for p in discovery.values():
+            self.assertNotIn("command_topic", p)
+            self.assertEqual(p["entity_category"], "diagnostic")
+
+if __name__ == "__main__":
+    unittest.main()

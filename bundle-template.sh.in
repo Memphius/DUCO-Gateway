@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# DUCO Gateway v1.0.0 — self-contained offline installer.
+# Default: upgrade existing service, with active control disabled.
+set -euo pipefail
+umask 077
+[[ $(id -u) != 0 ]] || { echo "Run as your regular Pi account, not root."; exit 1; }
+[[ $# -le 1 ]] || { echo "Usage: bash $0 [--extract-only|--install]"; exit 1; }
+action=${1:---upgrade}
+case "$action" in
+    --upgrade|--extract-only|--install) ;;
+    *) echo "Usage: bash $0 [--extract-only|--install]"; exit 1 ;;
+esac
+dest="$HOME/DUCO-Gateway-1.0.0"
+if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "STOP: $dest already exists. No files overwritten."
+    echo "Use the existing directory and run bash upgrade.sh or bash enable-control.sh --enable as appropriate."
+    exit 1
+fi
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+base64 -d > "$stage/gateway.tar.gz" <<'DUCO_ARCHIVE'
+@@ARCHIVE@@
+DUCO_ARCHIVE
+printf '%s  %s\n' '@@SHA256@@' "$stage/gateway.tar.gz" | sha256sum -c -
+mkdir "$dest"
+tar -xzf "$stage/gateway.tar.gz" -C "$dest"
+echo "Extracted: $dest"
+if [[ $action == --extract-only ]]; then exit 0; fi
+cd "$dest"
+if [[ $action == --install ]]; then bash install.sh; else bash upgrade.sh; fi
+echo
+echo "Upgrade/install complete. Read-only by default."
+echo "For local commissioning: cd $dest && bash commission.sh --inspect"
+echo "To opt into supervised experimental boost control:"
+echo "cd $dest && bash enable-control.sh --enable"

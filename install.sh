@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install read-only gateway on the local Raspberry Pi; never modify a prior install.
+# Install gateway (read-only by default) on the local Raspberry Pi; never modify a prior install.
 set -euo pipefail
 umask 077
 if [[ $(id -u) == 0 ]]; then
@@ -50,7 +50,7 @@ PY
 /usr/bin/python3 "$SRC/gateway.py" "$stage/config.json" --preflight
 cat > "$stage/duco-gateway.service" <<UNIT
 [Unit]
-Description=DUCO Gateway read-only MQTT v0.2.0
+Description=DUCO Gateway MQTT v1.0.0
 After=network.target
 
 [Service]
@@ -61,7 +61,9 @@ SupplementaryGroups=dialout
 ExecStart=/usr/bin/python3 -u /opt/duco-gateway/gateway.py /opt/duco-gateway/config.json
 Restart=on-failure
 RestartSec=10
-TimeoutStopSec=15
+TimeoutStopSec=60
+StateDirectory=duco-gateway
+StateDirectoryMode=0700
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -82,7 +84,17 @@ sudo install -o root -g "$GROUP" -m 0640 "$stage/config.json" "$DIR/config.json"
 sudo install -o root -g root -m 0644 "$stage/duco-gateway.service" "$UNIT"
 sudo systemctl daemon-reload
 sudo systemctl enable --now duco-gateway.service
-sleep 5
-systemctl is-active duco-gateway.service
+invocation=$(systemctl show -p InvocationID --value duco-gateway.service)
+ok=0
+for attempt in $(seq 1 36); do
+    if [[ -n "$invocation" && "$invocation" != 00000000000000000000000000000000 ]] &&
+        systemctl is-active --quiet duco-gateway.service &&
+        sudo journalctl "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat | grep -F 'Geldige DUCO meting; HA sensoren online' >/dev/null; then
+        ok=1
+        break
+    fi
+    sleep 2
+done
+[[ $ok == 1 ]] || { echo "STOP: installation exists but fresh MQTT telemetry was not confirmed. Inspect health.sh; configuration is preserved."; exit 1; }
 sudo journalctl -u duco-gateway.service -n 15 --no-pager
 echo "Check Home Assistant MQTT discovery. A running service is not yet a full end-to-end proof."

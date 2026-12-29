@@ -1,0 +1,201 @@
+# Release history
+
+## 1.0.0 — 29 December 2026
+
+- Consolidated monitoring, local control, diagnostics, commissioning, offline install/upgrade and rolling recovery.
+- Default cap 80%; explicit supervised 90% and 98% ceilings, 1% resolution, firmware cap read twice before writes.
+- Physical-board-bound ownership journal; invalid or legacy journal blocks writes for manual reconciliation.
+- Strict local flag validation and maintenance locking; read-only health check; reproducible distribution and automated regression tests.
+- Actual 0.7.1 hardware validation reached 80% with confirmed AUTO recovery. No field validation claimed for 90–98% or 1.0.0 itself.
+
+## Compatibility and status
+
+On 29 December 2026 the v0.3.1 live 40% / 15-minute boost started at
+16:23:18 CET and returned to idle at 16:38:20 CET, raw override 255, target
+10%, and about 366 rpm within 30 seconds; the timer reported zero. This
+validates the observed timer cycle, not yet recovery after restart or MQTT/USB
+loss. The v0.4.0 inventory still requires a real-box test.
+
+The parser was tested offline against observed responses from a Silent
+BMB-BASIC 2V3, firmware 14033.5.4.0 (115200 8N1 with a 4 ms inter-character
+delay). On 29 December 2026, the initial 0.3-second USB serial settle time
+caused a first-command timeout on this board. Increasing it to 2 seconds
+resolved the observed installation failure; the physical Raspberry Pi then
+started the service and all eight Home Assistant MQTT sensors received valid
+measurements, including subsequent updates. Automatic startup after a reboot, MQTT reconnection and valid serial
+measurements were observed on 0.1.x. A subsequent intermittent incomplete
+serial response and unavailable HA sensors show that long-term stability is
+not yet proven. The v0.2.0 service was subsequently observed in Home Assistant with
+14 sensors. On the exact board/firmware above, a supervised direct serial
+test on 29 December 2026 confirmed 40% override (371 to 873 rpm), followed
+by release with value 255 and a return to a 10% target. The integrated
+v0.3.1 reboot/disconnection recovery still requires live validation; the
+observed MQTT boost and timer cycle passed as described above. Unit tests simulate these paths; they do not
+prove physical fail-safe behavior. WAN-disconnected operation requires validation. Other models are not
+claimed to be supported yet.
+If required fields are missing or a reply is malformed, the gateway does not
+publish guessed readings.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests -v
+bash -n install.sh
+bash -n upgrade.sh
+bash -n enable-control.sh
+```
+
+The unit tests use captured-format synthetic replies and require no hardware or
+broker. The code is original. Technical references (no third-party code
+included):
+
+- [py-duco-mqtt](https://github.com/martenjacobs/py-duco-mqtt) (serial / MQTT approach)
+- [Ventilation Web Tool protocol notes](https://github.com/arnemauer/ventilation-web-tool/blob/main/PROTOCOL.md)
+- [Ducobox ESPEasy Plugin](https://github.com/arnemauer/Ducobox-ESPEasy-Plugin)
+
+## Roadmap
+
+- 0.2: firmware and component diagnostics, bounded serial retry (implemented).
+- 0.3: opt-in, bounded boost and recovery (implemented, simulated tests passed;
+  live integrated validation pending). v0.3.0 live tests received MQTT start requests but the immediate confirmation failed; AUTO recovery was observed. v0.3.1 adds bounded confirmation and explicit feedback. One board/firmware pair only.
+- 0.4.0 test: read-only service inventory, local archives, HA diagnostic sensors.
+- Later: supervised RPM/airflow characterisation and explicit opt-in commissioning
+  with verified restore; native watchdog/expiry investigation and humidity automation.
+
+Please report issues with firmware, board type, gateway version and a **redacted**
+description of the failed step. Do not submit passwords, serial numbers, IP
+addresses, raw unredacted logs or other personal data.
+
+## v0.5.0 — local maximum-high-level commissioning preview
+
+Current board firmware 14033.5.4.0 / BMB-BASIC 2V3 only. Changes are local,
+not MQTT commands. Disable control first, upgrade, then run:
+
+```sh
+bash commission.sh --inspect
+bash commission.sh --set 70
+# after verifying the physical installation and the new readback:
+bash commission.sh --restore
+```
+
+The operator chooses the exact value and confirms it locally. A maximum
+increase of 10 percentage points per transaction and cap of 80% apply to
+that preview. The v0.5.0 HA boost cap was 60%. Before any write, a private
+exclusive journal captures the 45 observed values; the readback verifies
+that only FanParaSet parameter 1 changed before NodeSaveData 1, and verifies
+all 45 again afterward. NodeSaveData's acknowledgement and readback do not
+prove persistence across a power cycle. A malformed or lost reply never
+causes an automatic write retry. A pending transaction blocks more changes
+and active MQTT control; restore uses the last matching board journal and
+refuses unexpected differences. Journals contain a hashed board identity,
+not the serial number. Do not delete the pending journal to bypass checks.
+The serial protocol lacks transactional integrity; a garbled command could
+have already affected configuration before detection. These 45 values are
+not a full firmware backup. No factory reset or automatic calibration is
+performed. Keep the physical control available and supervise operation.
+Use measured airflow to commission the ventilation system; percentages are
+not m³/h. Existing installation limits and manufacturer's guidance apply.
+
+
+## v0.6.0 — verified boost ceiling and consolidated recovery
+
+- The maximum selectable boost is the lowest of the actual MAX HIGH LEVEL,
+  MAX FAN OUT and preview ceiling (80%), rounded down to a 5% step. Two
+  identical full FanParaGet frames are required at opt-in and before every
+  start. Failure blocks the start. The last verified ceiling is reported
+  to HA; discovery updates if the limit changes. A lower limit never
+  silently starts a lower boost in place of a higher requested boost.
+- 65–80% is a supervised 15-minute preview. Boost and recovery use the
+  existing ownership marker, time limit and verification. No writes at
+  90/95/98%; those are possible future goals conditional on physical
+  airflow, noise, operating limits and high-level stability.
+- Parameters are not changed by upgrading. The last field-verified box
+  setting was 80%, with 40% measured at 1056 rpm and 60% at 1468 rpm while
+  AUTO returned correctly. Those are single samples, not calibrated flow.
+  The new 65–80% commands still need live validation.
+- Local read errors have at most three attempts; commissioning writes
+  use 12 ms inter-character pacing and a 15 s reply deadline, once only.
+  An exact echo and explicit Done are required. The known save CRC log may
+  accompany Done but is not accepted by itself. This mitigates incomplete
+  replies but has not been physically validated as a fix.
+- Existing commissioning journals remain compatible. --inspect checks
+  the pending target against all 45 settings, --finish saves an already
+  verified target without reissuing FanParaSet, --accept archives a target
+  after operator-confirmed actual box power interruption and fresh readback,
+  without a DUCO write. BootCnt is shown for diagnosis, not used as sole
+  persistence proof. --restore retains original recovery behavior.
+  Never delete pending or owned markers to bypass safety.
+- Upgrade from 0.5.0 after disabling control and confirming AUTO. Existing
+  MQTT credentials, service identity, data directory and transaction
+  archives are preserved. No new firmware parameter writes during upgrade.
+
+
+## v0.7.0 — hardened serial framing and staged high preview
+
+Live validation of v0.6.0 on one DucoBox Silent (29 December 2026):
+70% target, 1696 rpm; 80% target, 1905 rpm. Both returned to AUTO with
+raw override 255 and a target of 10% (approximately 400 rpm). Those
+are observed speeds, not an airflow or motor safety certification.
+
+- Read commands are paced at 8 ms per character (previously 4 ms).
+  A standalone leading prompt or prompt-prefixed command echo is accepted;
+  arbitrary preceding output, duplicate echoes, incomplete prompts,
+  short byte writes and corrupt frames are rejected. The read deadline
+  stays bounded. Read failures still reopen the serial port once for
+  measurement; no boost or commissioning write is blindly repeated.
+- If an AUTO write loses its acknowledgement during normal operation,
+  reconnect, verify the supported board and confirm release with two
+  fresh reads. If not confirmed, keep the recovery marker and retry
+  through existing recovery handling. Shutdown retains the bounded
+  existing recovery path. Optional service failures identify the command
+  without exposing raw serial replies.
+- Normal `bash enable-control.sh --enable` still caps at 80%. No parameter
+  change occurs on installation or upgrade. 85/90% support requires a
+  separately confirmed local high-preview opt-in and actual hardware
+  limit readback twice. Above 60%, boosts are restricted to 15 minutes
+  and supervised use. Recovery markers for 85/90% remain readable even
+  when control is disabled. Neither 95% nor 98% is enabled in this build.
+- Local commissioning accepts a maximum 10-percentage-point step up to
+  90%, with an additional `AIRFLOW VERIFIED` confirmation above 80%.
+  **Do not proceed above 80% until the permitted installation limit and
+  airflow have been independently verified by appropriate measurement and
+  commissioning.** An RPM observation alone does not establish m³/h.
+  No changes to min RPM, fan output, humidity control or calibration.
+- For a lost commissioning acknowledgement, `--inspect` first; if all
+  45 settings match the intended target, `--finish` performs only the
+  separate explicit save attempt. Uncertain replies do not automatically
+  trigger another write. Existing journal / AUTO recovery remains intact.
+
+Upgrade normally, then verify Home Assistant measurements and repeat a
+supervised boost at the existing 80% limit before considering higher
+operation. The high-preview code is not yet field validated. Software
+unit tests cannot verify physical ventilation, persistence or hardware
+behavior in the event of complete USB or Pi power loss.
+
+
+## v0.7.1 — read-only retry before boost, precise logs
+
+v0.7.0 reached MQTT and valid telemetry, but the live 80% request on
+29 December 2026 failed with a TimeoutError without confirmed boost.
+The box remained in AUTO. Optional FanParaGet and SensorCtrlParaGet
+reads also had errors; the exact failed preflight command was not logged
+in v0.7.0. The v0.7.1 changes do not claim a hardware fix.
+
+- Return read pacing to the previously successful 4 ms and allow 350 ms
+  between completed commands. Keep strict echo, prompt and readback checks.
+- Before any override write, retry the complete read-only preflight once
+  after reopening the UART on an I/O/parse failure. Revalidate physical
+  board type/firmware, fresh measurements, core health, two matching fan
+  limit reads and final AUTO state. An AUTO request, session change or
+  expiry of the 35-second preflight window cancels authorization to write.
+  A start is sent at most once; after a write error, use owned AUTO recovery.
+- Log the failed stage and, for missing prompts, command name and received
+  byte count; never log raw serial data. Optional diagnostic reads yield
+  between commands if a control request arrives.
+- Do not republish all discovery entities when verification temporarily
+  fails; update control discovery only on a newly verified changed ceiling.
+  An owned AUTO request can attempt verified release even if control is
+  temporarily unverified or regular telemetry is unavailable.
+- New tests cover read retry, cancellation, ownership, refusal and write
+  non-replay. Hardware validation remains required; no new DUCO parameter
+  changes or higher preview release during an ordinary upgrade.
