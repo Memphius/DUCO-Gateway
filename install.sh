@@ -50,7 +50,7 @@ PY
 /usr/bin/python3 "$SRC/gateway.py" "$stage/config.json" --preflight
 cat > "$stage/duco-gateway.service" <<UNIT
 [Unit]
-Description=DUCO Gateway read-only MQTT v0.1.1
+Description=DUCO Gateway read-only MQTT v0.2.0
 After=network.target
 
 [Service]
