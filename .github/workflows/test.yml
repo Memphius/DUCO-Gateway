@@ -16,5 +16,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests -q
+      - run: python -m unittest discover -s patches/read-spread-20270101 -p test_installer.py -q
       - run: bash -n install.sh upgrade.sh enable-control.sh commission.sh health.sh
       - run: python build-bundle.py /tmp/duco-bundle.sh && bash -n /tmp/duco-bundle.sh

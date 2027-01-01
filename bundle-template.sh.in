@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DUCO Gateway v1.1.5 — self-contained offline installer.
+# DUCO Gateway v1.1.6 — self-contained offline installer.
 # Default: upgrade existing service, with active control disabled.
 set -euo pipefail
 umask 077
@@ -10,7 +10,7 @@ case "$action" in
     --upgrade|--extract-only|--install|--upgrade-with-controls) ;;
     *) echo "Usage: bash $0 [--extract-only|--install|--upgrade-with-controls]"; exit 1 ;;
 esac
-dest="$HOME/DUCO-Gateway-1.1.5"
+dest="$HOME/DUCO-Gateway-1.1.6"
 if [[ -e "$dest" || -L "$dest" ]]; then
     echo "STOP: $dest already exists. No files overwritten."
     echo "Use the existing directory and run bash upgrade.sh or bash enable-control.sh --enable as appropriate."

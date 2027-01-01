@@ -1,0 +1,39 @@
+{
+  "source_sha256": "65dcd019fd80d939c7f1a45549c2d110847303a182857a3fb3b22a49615653dd",
+  "patch_base_sha256": "0db300d5f2d752dfccee2e8a776042629322425f2f46f315eaae09294865818e",
+  "patch_candidate_sha256": "65dcd019fd80d939c7f1a45549c2d110847303a182857a3fb3b22a49615653dd",
+  "suites": [
+    {
+      "suite": "repository_gateway_regressions",
+      "tests": 252,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "passed": true,
+      "duration_s": 1.234,
+      "details": []
+    },
+    {
+      "suite": "exact_source_patch_installer",
+      "tests": 35,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "passed": true,
+      "duration_s": 5.497,
+      "details": []
+    }
+  ],
+  "total_tests": 287,
+  "all_passed": true,
+  "commands": [
+    "PYTHONPATH=. python3 -B -m unittest discover -s tests -q",
+    "PYTHONPATH=.:patches/read-spread-20270101 python3 -B -m unittest discover -s patches/read-spread-20270101 -p test_installer.py -q"
+  ],
+  "scope": "Offline verification with mocked serial devices, MQTT, clocks, and systemd; installer uses temporary filesystem roots. No real device or service actions.",
+  "limits": [
+    "This changes optional background-read scheduling only; mandatory measurement, authorization, command and recovery code remain unchanged.",
+    "Profile and diagnostic batches still contain multiple existing read commands.",
+    "These tests do not establish that field LOG DATA LOST events have been eliminated."
+  ]
+}

@@ -1,8 +1,56 @@
 # DUCO Gateway (Raspberry Pi)
 
-**v1.1.5 — restores the operational MQTT controls and adds verified live humidity/CO2 setpoint adjustment within the SERVICE device. Permanent storage is optional and separately confirmed. CO2 remains experimental. Default boost maximum remains 80%; staged local opt-ins support up to 98%.** An independent Python bridge for
+**v1.1.6 + read-spread hotfix — stability candidate. Optional serial batches are deferred after a failed read or reconnection. Installation and initial HA telemetry have been verified; long-term serial stability remains under observation. Existing control and persistence safeguards remain. Default boost maximum is 80%; staged local opt-ins support up to 98%.** An independent Python bridge for
 a DucoBox Silent and Home Assistant via local MQTT. This is not an official DUCO
 product. No Internet or cloud service is needed during operation.
+
+## Current stability candidate (1 January 2027)
+
+The repository now includes the exact gateway source used for the installed
+`duco-read-spread-20270101-1` hotfix: SHA256
+`65dcd019fd80d939c7f1a45549c2d110847303a182857a3fb3b22a49615653dd`.
+The gateway version stays **1.1.6** so existing local enable/health checks remain
+compatible. The startup journal also prints `DUCO_READ_SCHEDULE` with the patch
+ID; use the source hash/patch ID to distinguish it from the earlier 1.1.6
+candidate. The previous tagged releases and distributions remain historical.
+This update is a candidate on main, not a claim that UART errors are solved.
+
+After a serial session/retry change or failed cycle, optional reads require
+at least **60 seconds** of quiet and **two successful normal measurements** on
+the same connection. Thereafter at most one optional batch can follow a newly
+completed normal measurement, with at least 10 seconds between batch starts.
+Core diagnostics, native profiles and SERVICE inventory are spread over
+measurement rounds. A partial valid SERVICE inventory finishes before other
+optional work. Profile/core batches still contain up to five/three reads;
+mandatory four-read safety inspection is not delayed by this scheduler.
+
+The four normal measurements, 25-second delay after a normal measurement,
+5-second owned-boost cadence, 1-second stop follow-up, parser, 8-second timeout,
+retry logic, Start/Stop/recovery and write authorisation checks are unchanged
+by the read-spread hotfix. Optional values can temporarily be unknown/stale;
+they never provide fresh authority for a write. Pending commands and owned
+boosts take priority. Core diagnostics remain possible in monitor-only and
+external modes; profile/SERVICE reads require idle AUTO without override.
+
+The bounded passive diagnostic hook is also retained. It is **off by default**
+without the matching root-owned, short-lived activation file. No diagnostic
+window is created or renewed by a normal installation, upgrade or by the
+read-spread installer. It observes existing calls only, with at most 24 timeout
+and 48 availability details per process, plus one startup event, and a maximum
+two-hour deadline. It does not accept a missing prompt or change device settings.
+
+**Initial field evidence:** on 1 January 2027 the installed hotfix delivered
+20 successful natural measurement cycles with all three error counters zero,
+AUTO, no owned boost and `no_error`; a complete 45-parameter SERVICE inventory
+was received in HA. Counters start again with each gateway process. This short
+window does not establish a lower long-term error rate, absence of every
+restart, or a full resolution of `LOG DATA LOST`.
+
+The exact-source maintenance installer and 35 offline installer tests are in
+[patches/read-spread-20270101](patches/read-spread-20270101). It is only for the
+previously diagnosed 1.1.6 source and refuses other hashes; ordinary users should
+use the full candidate distribution below. If the hotfix is already installed,
+no further upgrade or ventilation action is needed to synchronise GitHub.
 
 ## Hardware and prerequisites
 
@@ -73,18 +121,26 @@ sudo journalctl -u duco-gateway.service -n 30 --no-pager
 When the MQTT integration is configured, discovery creates a device with eight
 sensors: relative humidity, temperature, actual and filtered fan RPM, requested
 ventilation percentage, humidity demand, ventilation mode and remaining
-manual-mode countdown. The gateway publishes fresh readings about every 30 seconds (about 5–10 seconds during an active boost). Six additional
-diagnostic entities show firmware, board type, core status, detected read
-commands, serial retry count and failed measurement cycles (counters since
-process start). Optional firmware diagnostics are refreshed at most every
-15 minutes on success; missing diagnostics are shown as unknown and retried
-after two minutes. No hardware identifiers are published.
+manual-mode countdown. The gateway publishes fresh readings about every 30 seconds (about 5–10 seconds during an active boost). Eight additional diagnostic entities show firmware, board type, core status,
+observed read commands, serial retries, failed cycles, successful cycles and
+SERVICE inventory failures (counters since process start). Essential firmware
+diagnostics are refreshed every 15 minutes on success, become due after a
+serial connection change and are retried after two minutes if incomplete.
+The optional scheduler described above determines the next eligible read slot. The
+long optional `Help /all` query is no longer sent during periodic monitoring;
+read-command reporting is based on successful measurements and diagnostics
+from the current serial connection. No hardware identifiers are published.
 
 - MQTT discovery configuration and availability are retained; measurements and commands are not.
 - MQTT reconnect and USB read failure handling are automatic. The serial
   connection stays open and one failed cycle is retried with a reopened UART.
   Only after both attempts fail is telemetry marked offline. No stale reading
-  is republished as a new measurement.
+  is republished as a new measurement. Allowlisted reads are paced at 8 ms per
+  byte instead of 4 ms and accept an indented terminal prompt; an exact echo,
+  terminal prompt, bounded frame and strict parsing remain mandatory. Hardware
+  write and save acknowledgement paths are unchanged. This may reduce dropped
+  responses on the older DUCO firmware; field measurements must establish the
+  effect.
 - No hardware serial numbers or raw diagnostic logs are published.
 - In read-only mode the bridge sends the allowlisted measurements and read-only
   diagnostics. The only serial exception is recovery of a previously owned boost.
@@ -117,6 +173,8 @@ MQTT or SSH ports to the Internet.
 | Read commands | Diagnostic sensor | Allowlisted read commands whose responses are detected; not a remote console. |
 | Serial retries | Diagnostic sensor | Count of serial measurement retries since process start. |
 | Failed cycles | Diagnostic sensor | Count of unsuccessful measurement cycles since process start. |
+| Successful cycles | Diagnostic sensor | Completed valid measurement cycles since process start (including cycles recovered by a retry). |
+| Service read failures | Diagnostic sensor | Number of incomplete periodic SERVICE inventory attempts, separate from the measurement retry counter. |
 | Boost ventilatiepercentage | Number, % | Selects the desired local boost level; does not start it. Zero means AUTO, never fan stop. |
 | Boost duur | Select, min | 15/30/45/60 minutes, software timer; changing the selection alone does not start ventilation. |
 | Ventilatiestand (override) | Select | AUTO releases a gateway-owned override; Laag/Midden/Hoog/Boost requests that local preset with selected duration. Physical demand has priority. |
@@ -346,7 +404,7 @@ local gateway presets; they do not overwrite these six firmware settings.
 
 ### How to validate and apply a first setpoint
 
-1. After installing 1.1.5 and enabling normal control once, open the SERVICE
+1. After installing 1.1.6 and enabling normal control once, open the SERVICE
    child device. Verify actual humidity and CO2 values are displayed.
 2. Enter one new humidity value (for example 65% from 70% RH). Wait for the
    SERVICE status to confirm actual DUCO readback. It sends a single
@@ -382,13 +440,27 @@ Legacy local commissioning remains available with a matching installed build,
 but is blocked while a live transaction is open. Do not remove pending files
 manually or send retained service or actuator commands.
 
+### Comparing serial stability
+
+After upgrading, leave the gateway in AUTO without initiating a boost or
+changing a SERVICE setpoint. For a comparable window (at least two hours,
+ideally overnight), record the increase of **Serial retries**, **Successful
+cycles**, **Failed cycles** and **Service read failures**. Retry fraction is
+`delta retries / (delta successful cycles + delta failed cycles)` for a single
+process lifetime; the counters reset when the gateway restarts. Home Assistant
+can record reset-aware statistics for all four counters. Confirm the SERVICE
+inventory returns to Actueel after any incomplete read and that fresh humidity
+and RPM measurements continue. A transient failure must never authorize a
+write; all active boost and SERVICE write preflights remain unchanged in policy.
+Do not treat the number of offline tests as proof of hardware reliability.
+
 ### Service inventory and private backup
 
 For the supported Silent board/firmware, after diagnostic checks, the gateway
 reads FanParaGet, SensorCtrlParaGet and VentCtrlParaGet, one group per regular
 eligible measurement. It skips groups during owned boost, manual mode,
 pending commands or serial fault. A new complete capture is attempted at most
-every 15 minutes on success; failed reads back off for two minutes. The
+every 15 minutes on success; failed reads back off for 30, 60 and then at most 120 seconds. Optional profile and core-diagnostic reads are deferred while a partial SERVICE inventory is in progress. A new serial connection discards partial groups; previous complete values remain display-only until reverified. The
 most recently verified inventory remains visible in memory, marked stale or
 failed and with its original timestamp/age after a fault. A different known
 board identity clears the display. A service restart still requires new
@@ -407,21 +479,21 @@ inventory. Do not post unreviewed archives or logs to GitHub.
 
 ## Offline distribution
 
-Download [the versioned installer](dist/DUCO-Gateway-v1.1.5.sh) on a connected
+Download [the candidate installer](dist/DUCO-Gateway-v1.1.6-read-spread.sh) on a connected
 computer. Transfer it to the Pi through your usual trusted file transfer or local media. Run it locally; no SSH session is required if a local console is available. The script does
 not need Internet access after Python dependencies have been installed.
 
 Fresh installation:
 
 ```sh
-bash DUCO-Gateway-v1.1.5.sh --install
+bash DUCO-Gateway-v1.1.6-read-spread.sh --install
 ```
 
 Upgrade (first disable control using the **currently installed** version and
 verify AUTO; resolve any pending transactions before upgrading):
 
 ```sh
-bash DUCO-Gateway-v1.1.5.sh --upgrade-with-controls
+bash DUCO-Gateway-v1.1.6-read-spread.sh --upgrade-with-controls
 ```
 
 The optional `--upgrade-with-controls` performs the one-time supervised opt-in
@@ -431,8 +503,10 @@ until enabled. The installer verifies its embedded archive checksum, refuses to 
 existing extraction directory and defaults to upgrade. Use `--extract-only`
 for inspection without installation or service changes. Built from an explicit
 source allowlist with deterministic timestamps. Build locally using
-`python3 build-bundle.py dist/DUCO-Gateway-v1.1.5.sh`.
-Use the commit-pinned distribution URL to reproduce a specific release.
+`python3 build-bundle.py dist/DUCO-Gateway-v1.1.6-read-spread.sh`.
+Use a commit-pinned distribution URL to reproduce this specific candidate.
+The extraction directory remains `DUCO-Gateway-1.1.6`; an existing directory is
+refused rather than overwritten. Retain the old directory/backup for rollback.
 
 ## Local commissioning and higher limits
 

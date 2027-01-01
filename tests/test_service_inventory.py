@@ -106,3 +106,70 @@ class InventoryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class V116InventoryTests(unittest.TestCase):
+    def setUp(self):
+        gateway.STOP.clear()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "inventory"
+        self.t = 10
+        self.inv = gateway.ServiceInventory(self.path, lambda: self.t)
+        self.link = Mock()
+
+    def test_backoff_bounded_and_reset_on_complete_snapshot(self):
+        with patch('gateway.read_command', side_effect=[TimeoutError(), TimeoutError(), TimeoutError(), TimeoutError(), FAN, SENSOR, VENT]) as read:
+            for i, delay in enumerate((30,60,120,120),1):
+                self.assertTrue(self.inv.step(self.link, EXPECTED, DIAG, False))
+                self.assertEqual(self.inv.failures,i)
+                self.assertEqual(self.inv.next_read,self.t+delay)
+                self.inv.invalidate()
+                self.assertEqual(self.inv.next_read,self.t+delay)
+                self.t+=delay-1
+                self.assertFalse(self.inv.step(self.link, EXPECTED, DIAG, False))
+                self.t+=1
+            for _ in range(3):
+                self.assertTrue(self.inv.step(self.link, EXPECTED, DIAG, False))
+            self.assertEqual(read.call_count,7)
+        self.assertEqual(self.inv.failures,4)
+        self.assertEqual(self.inv.consecutive_failures,0)
+        self.assertEqual(self.inv.state()['parameter_count'],45)
+        self.assertEqual(self.inv.next_read,self.t+gateway.SERVICE_INTERVAL)
+
+    def test_reconnect_discards_partial_snapshot_and_never_promotes_stale(self):
+        self.link.identity='a'*64
+        first=object(); second=object()
+        self.link.ser=first; self.link.open.return_value=first
+        with patch('gateway.read_command',side_effect=[FAN,FAN,SENSOR,VENT]) as read:
+            self.assertTrue(self.inv.step(self.link, EXPECTED, DIAG, False))
+            self.link.ser=second; self.link.open.return_value=second
+            self.assertFalse(self.inv.proposal_ready(self.link))
+            for _ in range(3):
+                self.assertTrue(self.inv.step(self.link, EXPECTED, DIAG, False))
+            self.assertEqual([r.args[1] for r in read.call_args_list],['FanParaGet','FanParaGet','SensorCtrlParaGet','VentCtrlParaGet'])
+        self.assertTrue(self.inv.proposal_ready(self.link))
+        self.link.ser=object()
+        self.inv.invalidate()
+        self.assertFalse(self.inv.proposal_ready(self.link))
+        self.assertEqual(self.inv.display_state()['humidity_setpoint'],70)
+
+    def test_busy_aborts_partial_snapshot_no_command(self):
+        with patch('gateway.read_command',return_value=FAN) as read:
+            self.assertTrue(self.inv.step(self.link, EXPECTED, DIAG, False))
+            self.assertFalse(self.inv.step(self.link, EXPECTED, DIAG, True))
+            self.assertEqual(self.inv.groups,{})
+            self.assertFalse(self.inv.proposal_ready(self.link))
+            self.assertEqual(read.call_count,1)
+
+    def test_optional_reads_wait_for_inventory_or_backoff(self):
+        self.assertTrue(self.inv.background_allowed(False))
+        with patch('gateway.read_command',side_effect=[FAN,SENSOR,VENT]):
+            for i in range(3):
+                attempted = self.inv.step(self.link, EXPECTED, DIAG, False)
+                self.assertFalse(self.inv.background_allowed(attempted))
+                self.assertEqual(self.inv.background_allowed(False),i==2)
+        self.t += gateway.SERVICE_INTERVAL
+        with patch('gateway.read_command',side_effect=TimeoutError()):
+            attempted = self.inv.step(self.link, EXPECTED, DIAG, False)
+        self.assertFalse(self.inv.background_allowed(attempted))
+        self.assertTrue(self.inv.background_allowed(False))

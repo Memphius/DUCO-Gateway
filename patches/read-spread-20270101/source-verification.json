@@ -1,0 +1,25 @@
+{
+  "base_sha": "0db300d5f2d752dfccee2e8a776042629322425f2f46f315eaae09294865818e",
+  "patched_sha": "65dcd019fd80d939c7f1a45549c2d110847303a182857a3fb3b22a49615653dd",
+  "exact_reverse_match": true,
+  "version_unchanged": "1.1.6",
+  "changed_sections": 9,
+  "safety_AST_classes_functions_unchanged": [
+    "Controller",
+    "LiveSetpoints",
+    "ReadDiagnostics",
+    "SerialLink",
+    "ServiceInventory",
+    "ServiceProposal",
+    "exchange",
+    "parse",
+    "parse_box",
+    "read_command"
+  ],
+  "offline_shell_syntax": "PASS",
+  "embedded_payload_exact_match": true,
+  "payload_sha256": "002b9f8d03f09122c65a83c44c00e3f6e7d5324b18b6459fca837df205ea7797",
+  "installer_backend_sha256": "9297f34d3ffab94f83af9b5dfcaa24e988086b4af4207756e4971927b0c2b416",
+  "installer_sha256": "d4e4c382da76ce28c6b908fd12aabdbca5f66a21127d5c00f23c26e8ed9b51aa",
+  "no_installed_device_changed": true
+}
