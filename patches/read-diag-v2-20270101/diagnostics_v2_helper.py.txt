@@ -1,0 +1,580 @@
+# Passive v2 observations. The original CLI acceptance and all I/O stay outside
+# this helper. It never writes files, reads UART/MQTT, or supplies control data.
+import functools as _read_diag_v2_functools
+import hashlib as _read_diag_v2_hashlib
+
+READ_DIAG_V2_PATCH = 'duco-read-diag-20270101-2'
+READ_DIAG_V2_ACTIVATION = Path('/run/duco-read-diag-20270101-v2.json')
+READ_DIAG_V2_MAX_WINDOW = 86400
+
+
+def _read_diag_v2_expiry():
+    """Fail closed unless a short private root regular file grants <=24 h."""
+    fd = None
+    try:
+        fd = os.open(READ_DIAG_V2_ACTIVATION, os.O_RDONLY | os.O_NOFOLLOW |
+                     os.O_CLOEXEC | os.O_NONBLOCK)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
+                info.st_mode & 0o022 or not 1 <= info.st_size <= 512):
+            return 0
+        raw = os.read(fd, 513)
+        if len(raw) != info.st_size or len(raw) > 512:
+            return 0
+        data = json.loads(raw.decode('ascii'))
+        if type(data) is not dict or data.get('patch_id') != READ_DIAG_V2_PATCH:
+            return 0
+        value = data.get('expires_at')
+        if type(value) not in (int, float) or not math.isfinite(value):
+            return 0
+        remaining = value - time.time()
+        if not math.isfinite(remaining) or not 0 < remaining <= READ_DIAG_V2_MAX_WINDOW:
+            return 0
+        return value
+    except BaseException:
+        return 0
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except BaseException:
+                pass
+
+
+class _ReadDiagV2Exchange:
+    """A context attached to the existing receive buffer; never touches ser."""
+    def __init__(self, owner, ser=None, command=None, enabled=False):
+        self.owner = owner
+        self.ser = ser
+        self.command = command
+        self.enabled = enabled
+        self.received = None
+        self.started_at = None
+        self.scope = 'other'
+        self.stage = 'entry'
+        self.scope_chain = []
+
+    def __enter__(self):
+        try:
+            if self.enabled and self.owner.active():
+                self.started_at = self.owner._mono()
+                self.scope = self.owner._scope
+                self.stage = self.owner._stage
+                self.scope_chain = list(self.owner._scope_chain[-6:])
+            else:
+                self.enabled = False
+        except BaseException:
+            self.enabled = False
+        return self
+
+    def attach(self, received_bytearray):
+        try:
+            if self.enabled and type(received_bytearray) in (bytearray, bytes):
+                self.received = received_bytearray
+        except BaseException:
+            pass
+        return received_bytearray
+
+    def __exit__(self, error_type, error, traceback):
+        try:
+            if self.enabled:
+                self.owner._exchange_finished(self, error)
+        except BaseException:
+            pass
+        return False
+
+
+class ReadDiagnosticsV2:
+    """Strictly bounded, fail-open observations of already-authorised calls."""
+    _CAPS = {'read_failure': 64, 'operation_failure': 48, 'comparison': 16,
+             'availability': 32, 'checkpoint': 24, 'startup': 1}
+    _MAX_EVENTS = 192
+    _MAX_EVENT_BYTES = 8192
+    _OPERATIONS = frozenset((
+        'SerialLink.measure', 'SerialLink.box', 'SerialLink.compatible',
+        'SerialLink.diagnostics', 'SerialLink.read_manual_profiles',
+        'SerialLink.read_boost_limit', 'Controller.inspect',
+        'Controller.refresh_profiles', 'Controller.command', 'Controller.restore',
+        'ServiceInventory.step', 'LiveSetpoints.tick', 'parse', 'parse_box',
+        'parse_diagnostic', 'parse_service_parameters', 'parse_manual_profiles'))
+    _STAGES = frozenset((
+        'entry', 'compatibility', 'core_check', 'manual_profiles', 'cache_profiles',
+        'first_profile_read', 'second_profile_read', 'compare_profiles',
+        'first_limit_read', 'second_limit_read', 'compare_limits', 'firmware_read',
+        'board_read', 'parameter_read', 'measurement_parse', 'before_retry',
+        'optional_batch'))
+    _COMMANDS = frozenset((
+        'SensorInfo', 'SensorCtrlInfo', 'FanSpeed', 'Network', 'SwVersion',
+        'BoardInfo', 'CoreGetError', 'Help /all', 'FanParaGet',
+        'SensorCtrlParaGet', 'VentCtrlParaGet', 'NodeConfigGet 1'))
+    # NodeConfigGet 1 may contain additional firmware-specific labels. Observe
+    # its stage/reason/digest, but do not retain any of its raw response.
+    _RAW_COMMANDS = frozenset((
+        'SensorInfo', 'SensorCtrlInfo', 'FanSpeed', 'FanParaGet',
+        'SensorCtrlParaGet', 'VentCtrlParaGet'))
+    _PROFILE_FIELDS = frozenset((
+        'auto_min', 'auto_max', 'manual_low', 'manual_middle', 'manual_high',
+        'manual_timeout'))
+    _FAN_FIELDS = frozenset(('MAX HIGH LEVEL', 'MAX FAN OUT'))
+    _CHECKPOINT_FIELDS = frozenset((
+        'successful_cycles', 'serial_retries', 'failed_cycles',
+        'service_read_failures', 'owned', 'verified', 'quiet_remaining_s',
+        'good_measurements', 'humidity', 'fan_rpm', 'countdown', 'override_raw',
+        'mode'))
+    _NUMERIC_DETAILS = _PROFILE_FIELDS | _FAN_FIELDS | frozenset((
+        'attempt', 'count', 'expected', 'actual', 'first', 'second',
+        'successful_cycles', 'serial_retries', 'failed_cycles',
+        'service_read_failures', 'serial_count'))
+    _MODES = frozenset(('AUTO', 'MAN', 'CNT', 'MAN1', 'MAN2', 'MAN3',
+                        'LOW', 'MIDDLE', 'HIGH', 'unknown', 'auto',
+                        'manual', 'low', 'middle', 'high'))
+    _STATUS = frozenset((
+        'unknown', 'ready', 'idle', 'active', 'disabled', 'unavailable',
+        'offline', 'online', 'available', 'unverified', 'verified', 'pending',
+        'blocked', 'error', 'recovery', 'restoring', 'released', 'boosting',
+        'unsupported', 'stale', 'waiting', 'deferred', 'failed', 'ok',
+        'checking', 'boost', 'recovering', 'recovery_pending',
+        'unsupported_hardware', 'external_override', 'external_mode'))
+    # Only these literal input messages can select a reason. No arbitrary
+    # exception message, class name, identifier, or caller string is emitted.
+    _REASONS = {
+        'Unexpected or duplicate manual profile field': 'profile_field_format_or_duplicate',
+        'Incomplete manual profile': 'profile_incomplete',
+        'Invalid manual profile values': 'profile_values_invalid',
+        'Manual profile reads inconsistent': 'profile_reads_inconsistent',
+        'Profile refresh deferred': 'profile_deferred',
+        'Unsupported profile board': 'profile_board_unsupported',
+        'Profile core status not healthy': 'profile_core_unhealthy',
+        'Fan limits inconsistent': 'fan_limits_inconsistent',
+        'Invalid local preview ceiling': 'preview_ceiling_invalid',
+        'Configured limit too low for boost slider': 'fan_limit_too_low',
+        'Unsupported boost limit': 'boost_limit_unsupported',
+        'Unexpected parameter index or label': 'parameter_index_or_label',
+        'Unexpected parameter format': 'parameter_format',
+        'Parameter out of observed integer format': 'parameter_numeric_range',
+        'Incomplete parameter group': 'parameter_group_incomplete',
+        'Invalid fan limits': 'fan_limits_invalid',
+        'Invalid humidity parameters': 'humidity_parameters_invalid',
+        'Te groot antwoord': 'response_too_large',
+        'Gateway stopping': 'stopping', 'Stopping': 'stopping',
+        'Onverwachte meetwaarde': 'measurement_out_of_range',
+        'BOX node 1 niet gevonden': 'box_missing',
+        'Invalid override': 'override_invalid',
+        'Unsupported or changed board': 'board_changed_or_unsupported',
+        'Different board': 'board_changed_or_unsupported',
+        'Core status not healthy': 'core_unhealthy',
+        'Not idle AUTO': 'not_idle_auto',
+        'Settings inconsistent': 'settings_inconsistent',
+        'Serial changed': 'serial_changed',
+        'Unexpected storage layout': 'storage_layout_invalid',
+        'Storage module not healthy': 'storage_unhealthy',
+        'Save context changed': 'save_context_changed',
+        'Compatibility mismatch': 'compatibility_mismatch',
+    }
+
+    def __init__(self, expires_at=0, clock=None, wall_time=None, logger=None):
+        self.clock = clock if clock is not None else time.monotonic
+        self.wall_time = wall_time if wall_time is not None else time.time
+        self.logger = logger if logger is not None else LOG
+        self.expires_at = 0
+        self.deadline = None
+        self._start_mono = None
+        self._start_wall = None
+        self._last_mono = None
+        self._clock_failed = False
+        self._scope = 'other'
+        self._stage = 'entry'
+        self._scope_chain = []
+        self._history = []
+        self._counts = {name: 0 for name in self._CAPS}
+        self._total = 0
+        self._last_checkpoint = None
+        self._marker_sent = False
+        self.port_generation = 0
+        self.port = None
+        try:
+            if (type(expires_at) not in (int, float) or
+                    not math.isfinite(expires_at) or expires_at <= 0):
+                return
+            wall = self._wall()
+            mono = self._mono()
+            remaining = expires_at - wall
+            if not math.isfinite(remaining) or not 0 < remaining <= READ_DIAG_V2_MAX_WINDOW:
+                return
+            self.expires_at = expires_at
+            self.deadline = mono + remaining
+            self._start_mono = mono
+            self._start_wall = wall
+            self._last_mono = mono
+        except BaseException:
+            self.deadline = None
+
+    @staticmethod
+    def _number(value):
+        if type(value) not in (int, float) or not math.isfinite(value):
+            return None
+        if not -1000000000000 <= value <= 1000000000000:
+            return None
+        return round(value, 6) if type(value) is float else value
+
+    def _mono(self):
+        value = self.clock()
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError('invalid diagnostic clock')
+        return value
+
+    def _wall(self):
+        value = self.wall_time()
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError('invalid diagnostic wall clock')
+        return value
+
+    def active(self):
+        try:
+            if self.deadline is None or self._clock_failed:
+                return False
+            mono = self._mono()
+            wall = self._wall()
+            if mono < self._last_mono:
+                self._clock_failed = True
+                return False
+            self._last_mono = mono
+            return (wall < self.expires_at and mono < self.deadline and
+                    0 <= mono - self._start_mono < READ_DIAG_V2_MAX_WINDOW)
+        except BaseException:
+            return False
+
+    def port_opened(self, port):
+        try:
+            if self.active():
+                self.port_generation += 1
+                self.port = port
+        except BaseException:
+            pass
+
+    def _context(self):
+        return {'scope': self._scope, 'stage': self._stage,
+                'scope_chain': list(self._scope_chain[-6:]),
+                'port_generation': self.port_generation}
+
+    def _emit(self, category, fields):
+        try:
+            if (category not in self._CAPS or not self.active() or
+                    self._total >= self._MAX_EVENTS or
+                    self._counts[category] >= self._CAPS[category]):
+                return False
+            mono, wall = self._mono(), self._wall()
+            elapsed = max(0, mono - self._start_mono)
+            payload = dict(fields)
+            payload.update(patch=READ_DIAG_V2_PATCH, event=category,
+                           utc=datetime.fromtimestamp(wall, timezone.utc).isoformat(),
+                           elapsed_s=round(elapsed, 6),
+                           clock_offset_s=round(wall - self._start_wall - elapsed, 6))
+            encoded = json.dumps(payload, ensure_ascii=True, separators=(',', ':'),
+                                 allow_nan=False)
+            # Preserve the most recent metadata and raw failure fragments.
+            # Trim oldest prior reads one at a time only when necessary.
+            trimmed = 0
+            history = payload.get('previous_reads')
+            if type(history) is list:
+                history = list(history)
+                payload['previous_reads'] = history
+                while (history and len(('DUCO_READ_DIAG_V2 ' + encoded).encode('utf-8'))
+                       > self._MAX_EVENT_BYTES):
+                    del history[0]
+                    trimmed += 1
+                    payload['history_trimmed_for_size'] = trimmed
+                    encoded = json.dumps(payload, ensure_ascii=True, separators=(',', ':'),
+                                         allow_nan=False)
+            if len(('DUCO_READ_DIAG_V2 ' + encoded).encode('utf-8')) > self._MAX_EVENT_BYTES:
+                return False
+            # Consume quota before calling a potentially hostile/re-entrant logger.
+            self._total += 1
+            self._counts[category] += 1
+            self.logger.info('DUCO_READ_DIAG_V2 %s', encoded)
+            return True
+        except BaseException:
+            return False
+
+    def started(self):
+        try:
+            if not self.active() or self._marker_sent:
+                return
+            self._marker_sent = True
+            if self._total >= self._MAX_EVENTS:
+                return
+            self._total += 1
+            try:
+                self.logger.info('DUCO_READ_DIAG_V2_ACTIVE patch=duco-read-diag-20270101-2')
+            except BaseException:
+                pass
+            self._emit('startup', {
+                'expires_at': self.expires_at, 'maximum_window_s': READ_DIAG_V2_MAX_WINDOW,
+                'event_limit': self._MAX_EVENTS, 'category_limits': dict(self._CAPS),
+                'event_byte_limit': self._MAX_EVENT_BYTES, 'previous_read_limit': 12,
+                'head_byte_limit': 256, 'tail_byte_limit': 128,
+                'raw_profile_included': False})
+        except BaseException:
+            pass
+
+    def observe(self, name):
+        operation = name if type(name) is str and name in self._OPERATIONS else 'other'
+        def decorate(function):
+            @_read_diag_v2_functools.wraps(function)
+            def observed(*args, **kwargs):
+                token = None
+                try:
+                    if self.active():
+                        token = (self._scope, self._stage, self._scope_chain)
+                        self._scope = operation
+                        self._scope_chain = (self._scope_chain + [operation])[-6:]
+                except BaseException:
+                    pass
+                try:
+                    return function(*args, **kwargs)
+                except BaseException as error:
+                    try:
+                        self.failure(operation, error)
+                    except BaseException:
+                        pass
+                    raise
+                finally:
+                    try:
+                        if token is not None:
+                            self._scope, self._stage, self._scope_chain = token
+                    except BaseException:
+                        pass
+            return observed
+        return decorate
+
+    def stage(self, stage_name):
+        try:
+            if self.active():
+                self._stage = (stage_name if type(stage_name) is str and
+                               stage_name in self._STAGES else 'other')
+        except BaseException:
+            pass
+
+    @classmethod
+    def _error(cls, error):
+        kind, reason = 'Exception', 'unexpected_error'
+        try:
+            if isinstance(error, TimeoutError):
+                kind, reason = 'TimeoutError', 'timeout'
+            elif isinstance(error, InterruptedError):
+                kind, reason = 'InterruptedError', 'interrupted'
+            elif isinstance(error, OSError):
+                kind, reason = 'OSError', 'io_error'
+            elif isinstance(error, ValueError):
+                kind, reason = 'ValueError', 'validation_error'
+            elif isinstance(error, KeyError):
+                kind, reason = 'KeyError', 'missing_field'
+            elif isinstance(error, TypeError):
+                kind, reason = 'TypeError', 'type_error'
+            elif isinstance(error, KeyboardInterrupt):
+                kind, reason = 'KeyboardInterrupt', 'interrupted'
+            elif isinstance(error, SystemExit):
+                kind, reason = 'SystemExit', 'interrupted'
+            args = error.args
+            if type(args) is tuple and len(args) == 1 and type(args[0]) is str:
+                reason = cls._REASONS.get(args[0], reason)
+        except BaseException:
+            pass
+        return kind, reason
+
+    def failure(self, operation, err, stage=None, details=None):
+        try:
+            if not self.active():
+                return
+            kind, reason = self._error(err)
+            fields = self._context()
+            fields.update(operation=(operation if type(operation) is str and
+                                      operation in self._OPERATIONS else 'other'),
+                          error_type=kind, reason=reason)
+            if stage is not None:
+                fields['stage'] = (stage if type(stage) is str and
+                                   stage in self._STAGES else 'other')
+            if type(details) is dict:
+                safe = {}
+                for key in self._NUMERIC_DETAILS:
+                    value = self._number(details.get(key))
+                    if value is not None:
+                        safe[key] = value
+                for key in ('firmware_ok', 'board_ok'):
+                    value = details.get(key)
+                    if type(value) is bool:
+                        safe[key] = value
+                if safe:
+                    fields['details'] = safe
+            fields['previous_reads'] = list(self._history)
+            self._emit('operation_failure', fields)
+        except BaseException:
+            pass
+
+    def exchange_scope(self, ser, command, read_only):
+        try:
+            enabled = (read_only is True and type(command) is str and
+                       command in self._COMMANDS and self.active())
+            return _ReadDiagV2Exchange(self, ser, command if enabled else None, enabled)
+        except BaseException:
+            return _ReadDiagV2Exchange(self)
+
+    @staticmethod
+    def _frame_flags(frame, command):
+        # Only bounded local copies are inspected. None feed the CLI parser.
+        text = frame.decode('ascii', errors='replace')
+        lines = text.splitlines()
+        while lines and lines[0].strip() in ('', '>'):
+            lines.pop(0)
+        if lines and lines[0].lstrip().startswith('> '):
+            lines[0] = lines[0].lstrip()[2:]
+        echo = bool(lines and lines[0].strip().lower() == command.lower())
+        duplicate_echo = any(line.strip().lower() == command.lower() for line in lines[1:])
+        last_body = next((i for i in range(len(lines)-1, -1, -1)
+                          if lines[i].strip() not in ('', '>')), 0)
+        interrupted = any(line.strip() == '>' for line in lines[1:last_body])
+        lower = frame.lower()
+        return {
+            'has_cr': b'\r' in frame, 'has_lf': b'\n' in frame,
+            'gt_count': frame.count(b'>'),
+            'prompt_at_end': bool(READ_PROMPT.search(frame)),
+            'echo_matches': echo, 'duplicate_echo': duplicate_echo,
+            'interrupted_prompt': interrupted,
+            'logdata_lost': (b'logdata lost' in lower or b'log data lost' in lower),
+            'unknown_command': (b'unknown cmd' in lower or b'incorrect cmd' in lower),
+            'explicit_failed': b'failed' in lower}
+
+    def _exchange_finished(self, sample, error):
+        try:
+            if not self.active() or sample.started_at is None:
+                return
+            duration = max(0, self._mono() - sample.started_at)
+            received = sample.received
+            if type(received) not in (bytearray, bytes):
+                received = b''
+            length = len(received)
+            # Original exchange rejects >16 KiB. Bound inspection even when the
+            # helper is called independently with a hostile oversized buffer.
+            frame = bytes(received[:65536])
+            flags = self._frame_flags(frame, sample.command)
+            kind, reason = self._error(error) if error is not None else ('none', 'ok')
+            if error is not None:
+                if flags['logdata_lost']:
+                    reason = 'logdata_lost'
+                elif flags['unknown_command']:
+                    reason = 'unknown_command'
+                elif flags['interrupted_prompt']:
+                    reason = 'interrupted_prompt'
+                elif flags['duplicate_echo'] or (length and not flags['echo_matches']):
+                    reason = 'bad_echo'
+                elif flags['explicit_failed']:
+                    reason = 'device_failed'
+                elif isinstance(error, InterruptedError):
+                    reason = 'interrupted'
+                elif isinstance(error, TimeoutError):
+                    reason = 'stopping' if STOP.is_set() else 'timeout'
+            generation = self.port_generation if sample.ser is self.port else None
+            record = {'command': sample.command, 'outcome': reason,
+                      'bytes': length, 'duration_s': round(duration, 6),
+                      'scope': sample.scope, 'stage': sample.stage,
+                      'scope_chain': list(sample.scope_chain[-6:]),
+                      'port_generation': generation}
+            if error is not None:
+                fields = dict(record, error_type=kind, reason=reason,
+                              previous_reads=list(self._history), **flags)
+                fields['frame_sha256'] = _read_diag_v2_hashlib.sha256(received).hexdigest()
+                fields['frame_inspection_truncated'] = length > len(frame)
+                if sample.command in self._RAW_COMMANDS:
+                    head, tail = bytes(received[:256]), bytes(received[-128:])
+                    fields.update(head_bytes=len(head), tail_bytes=len(tail),
+                                  head_hex=head.hex(), tail_hex=tail.hex(),
+                                  head_escaped=repr(head), tail_escaped=repr(tail),
+                                  complete_frame_in_head=length <= 256)
+                self._emit('read_failure', fields)
+            self._history.append(record)
+            if len(self._history) > 12:
+                del self._history[:-12]
+        except BaseException:
+            pass
+
+    def comparison(self, kind, left, right):
+        try:
+            if not self.active() or type(left) is not dict or type(right) is not dict:
+                return
+            if kind == 'manual_profiles' and type(kind) is str:
+                allowed = self._PROFILE_FIELDS
+            elif kind == 'boost_limits' and type(kind) is str:
+                allowed = self._FAN_FIELDS
+            else:
+                return
+            differences = {}
+            for key in sorted(allowed):
+                a, b = self._number(left.get(key)), self._number(right.get(key))
+                if a is not None and b is not None and a != b:
+                    differences[key] = {'left': a, 'right': b}
+            if differences:
+                fields = self._context()
+                fields.update(kind=kind, differences=differences)
+                self._emit('comparison', fields)
+        except BaseException:
+            pass
+
+    def checkpoint(self, fields):
+        try:
+            if not self.active() or type(fields) is not dict:
+                return
+            now = self._mono()
+            if self._last_checkpoint is not None and now - self._last_checkpoint < 3600:
+                return
+            safe = {}
+            for key in self._CHECKPOINT_FIELDS:
+                value = fields.get(key)
+                if type(value) is bool:
+                    if key in ('owned', 'verified'):
+                        safe[key] = value
+                elif key == 'mode':
+                    if type(value) is str and value in self._MODES:
+                        safe[key] = value
+                    else:
+                        numeric = self._number(value)
+                        if numeric is not None:
+                            safe[key] = numeric
+                else:
+                    numeric = self._number(value)
+                    if numeric is not None:
+                        safe[key] = numeric
+            if safe:
+                payload = self._context()
+                payload.update(safe)
+                payload['scoped_counters'] = dict(self._counts)
+                self._last_checkpoint = now
+                self._emit('checkpoint', payload)
+        except BaseException:
+            pass
+
+    def availability(self, previous, current, verified, status, announced,
+                     enabled, maximum_known, proposal_pending):
+        try:
+            if not self.active():
+                return
+            previous_safe = (previous is None or type(previous) is bool or
+                             (type(previous) is str and previous in ('online', 'offline')))
+            current_safe = (type(current) is bool or
+                            (type(current) is str and current in ('online', 'offline')))
+            if not previous_safe or not current_safe:
+                return
+            if previous == current:
+                return
+            fields = self._context()
+            fields.update(previous=previous, current=current,
+                          verified=verified is True,
+                          status=status if type(status) is str and status in self._STATUS else 'other',
+                          announced=announced is True, enabled=enabled is True,
+                          maximum_known=maximum_known is True,
+                          proposal_pending=proposal_pending is True)
+            self._emit('availability', fields)
+        except BaseException:
+            pass
+
+
+_READ_DIAG_V2 = ReadDiagnosticsV2(_read_diag_v2_expiry())
