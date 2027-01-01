@@ -1,5 +1,42 @@
 # Release history
 
+## 1.1.6 + read-spread hotfix — candidate (1 January 2027)
+
+- Synchronise the repository with the installed 1.1.6 stability candidate and
+  `duco-read-spread-20270101-1`; retain VERSION 1.1.6 and its existing helper
+  compatibility. Source identity is the startup patch marker and SHA256
+  `65dcd019fd80d939c7f1a45549c2d110847303a182857a3fb3b22a49615653dd`.
+- After reconnect/retry or failed cycle, require 60 seconds and two successful
+  normal measurements before optional serial work. Permit only one optional
+  batch per new normal measurement, with a 10-second minimum batch-start gap.
+  Prioritise a valid partial SERVICE snapshot, commands, owned boost and pending
+  SERVICE requests; preserve the two-minute incomplete-diagnostics backoff.
+- Preserve monitor-only/external-mode core diagnostics, normal/owned/stop-tail
+  measurement cadences, serial parsing/timeouts, safety inspection, control,
+  live-setting and recovery code. Profile/core batches remain five/three reads;
+  the scheduler reduces optional bursts, not all serial traffic.
+- Include the existing opt-in, time-/volume-bounded passive read diagnostic
+  hook, disabled by default. Normal installs and this scheduling patch do not
+  create or extend its activation file. Lost/incomplete replies stay rejected.
+- Add portable main-loop, diagnostics and installer tests, exact-source patch
+  material and a freshly built candidate distribution. The full offline suite
+  covers 287 tests (198 existing, 29 diagnostics, 25 scheduling, 35 installer).
+- Initial field observation: 20 successful measurement cycles and zero serial
+  retries, failed cycles or SERVICE read failures, AUTO/no override/no core
+  error, and completion of the 45-parameter SERVICE inventory in HA. This is
+  initial operation only; long-term stability and the original source of
+  `LOG DATA LOST` remain open. No firmware setting was changed by this hotfix.
+
+## 1.1.6 — stability candidate (30 December 2026)
+
+- Pace allowlisted read-only commands at 8 ms per byte; accept an indented terminal prompt without accepting missing, duplicate or interrupted command frames. Write acknowledgements and command allowlists are unchanged.
+- Remove periodic long Help /all requests; report confirmed reads and recheck essential diagnostics on reconnection.
+- Finish a partial SERVICE inventory before optional profiles/diagnostics; drop it on disconnect, busy state or failed read. Retry incomplete inventories at 30/60/120 seconds. Preserve confirmed display data only; never authorize from stale settings.
+- Count successful measurement cycles and periodic SERVICE failures separately. All four diagnostic counters are reset-aware in Home Assistant.
+- Keep MQTT topics, existing entity IDs, device layout, boost ceiling, timers, firmware settings and transactional storage safeguards intact.
+- 198 local regression tests passed (including the 185 existing tests).
+- Field validation pending: compare retry fraction and complete SERVICE refresh over a representative operating window. No claim of eliminated UART faults or a new firmware setting.
+
 ## 1.1.5 — 29 December 2026
 
 - Fix stale version check in enable-control.sh (previously 1.1.3).

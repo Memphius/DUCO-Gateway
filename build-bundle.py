@@ -15,7 +15,25 @@ FILES = ("gateway.py", "commission.py", "install.sh", "upgrade.sh",
          "CHANGELOG.md", "SECURITY.md", "LICENSE", ".gitignore",
          "build-bundle.py", "bundle-template.sh.in",
          "tests/test_gateway.py", "tests/test_control.py", "tests/test_commission.py",
-         "tests/test_diagnostics.py", "tests/test_service_inventory.py", "tests/test_service_proposal.py", "tests/test_live_setpoints.py")
+         "tests/test_diagnostics.py", "tests/test_service_inventory.py", "tests/test_service_proposal.py", "tests/test_live_setpoints.py",
+         'tests/test_diagnostics_patch.py',
+         'tests/test_read_schedule.py',
+         'patches/read-spread-20270101/DUCO-1.1.6-uitleesrust.sh',
+         'patches/read-spread-20270101/LICENSE',
+         'patches/read-spread-20270101/README.md',
+         'patches/read-spread-20270101/background_loop.py.txt',
+         'patches/read-spread-20270101/build_delivery.py',
+         'patches/read-spread-20270101/build_manifest.json',
+         'patches/read-spread-20270101/build_patch.py',
+         'patches/read-spread-20270101/candidate/gateway.py',
+         'patches/read-spread-20270101/gateway-original.py',
+         'patches/read-spread-20270101/gateway-read-spread.patch',
+         'patches/read-spread-20270101/installer_backend.py',
+         'patches/read-spread-20270101/schedule_helper.py.txt',
+         'patches/read-spread-20270101/source-verification.json',
+         'patches/read-spread-20270101/test-results.json',
+         'patches/read-spread-20270101/test_installer.py',
+         )
 if len(sys.argv) != 2:
     raise SystemExit("Usage: python3 build-bundle.py OUTPUT.sh")
 raw = io.BytesIO()

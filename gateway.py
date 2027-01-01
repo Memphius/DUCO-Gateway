@@ -18,12 +18,16 @@ import sys
 import threading
 import time
 
-VERSION = "1.1.5"
+VERSION = "1.1.6"
 BASE = "duco/gateway"
 SAFE_COMMANDS = frozenset(("SensorInfo", "FanSpeed", "Network", "SensorCtrlInfo"))
 DIAGNOSTIC_COMMANDS = ("SwVersion", "BoardInfo", "CoreGetError", "Help /all")
 MEASURE_COMMANDS = ("SensorInfo", "FanSpeed", "Network", "SensorCtrlInfo")
 DIAGNOSTIC_INTERVAL = 900
+CORE_DIAGNOSTIC_COMMANDS = DIAGNOSTIC_COMMANDS[:3]
+READ_CHAR_DELAY = 0.008
+# Firmware CLI prompts may be indented; a line delimiter is still mandatory.
+READ_PROMPT = re.compile(rb"[\r\n][ \t]*>[ \t\r\n]*\Z")
 SERVICE_COMMANDS = ("FanParaGet", "SensorCtrlParaGet", "VentCtrlParaGet")
 PROFILE_COMMAND = "NodeConfigGet 1"
 # label, unit, device_class, state_class
@@ -39,6 +43,186 @@ SENSORS = {
 }
 LOG = logging.getLogger("duco")
 STOP = threading.Event()
+
+# Temporary passive logging only; no extra serial/MQTT calls or altered guards.
+READ_DIAG_PATCH = 'duco-read-diag-20270101-1'
+READ_DIAG_ACTIVATION = Path('/run/duco-read-diag-20270101.json')
+
+
+def _read_diag_expiry():
+    """Only a short, root-owned regular file may activate the two-hour window."""
+    fd = None
+    try:
+        fd = os.open(READ_DIAG_ACTIVATION, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            return 0
+        raw = os.read(fd, 513)
+        if len(raw) > 512:
+            return 0
+        data = json.loads(raw.decode('ascii'))
+        value = data.get('expires_at')
+        if (data.get('patch_id') != READ_DIAG_PATCH or isinstance(value, bool)
+                or not isinstance(value, (int, float)) or not math.isfinite(value)):
+            return 0
+        return value
+    except Exception:
+        return 0
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+class ReadDiagnostics:
+    """Bounded observations of existing calls; failures must remain invisible."""
+    def __init__(self, expires_at=0, clock=None, wall_time=None, logger=None):
+        self.clock = clock if clock is not None else time.monotonic
+        self.wall_time = wall_time if wall_time is not None else time.time
+        self.logger = logger if logger is not None else LOG
+        self.expires_at = expires_at
+        self.deadline = None
+        self.timeout_events = 0
+        self.availability_events = 0
+        self.port_generation = 0
+        self.port = None
+        try:
+            remaining = float(expires_at) - self.wall_time()
+            if math.isfinite(remaining) and 0 < remaining <= 7200:
+                self.deadline = self.clock() + remaining
+        except Exception:
+            pass
+
+    def active(self):
+        return (self.deadline is not None and self.wall_time() < self.expires_at
+                and self.clock() < self.deadline)
+
+    def port_opened(self, port):
+        try:
+            self.port_generation += 1
+            self.port = port
+        except Exception:
+            pass
+
+    def started(self):
+        try:
+            if self.active():
+                self._emit('diagnostics_enabled', {
+                    'expires_at': self.expires_at, 'timeout_limit': 24,
+                    'availability_limit': 48, 'tail_limit': 32,
+                })
+        except Exception:
+            pass
+
+    def _emit(self, event, fields):
+        payload = dict(fields, patch=READ_DIAG_PATCH, event=event,
+                       utc=datetime.fromtimestamp(self.wall_time(), timezone.utc).isoformat())
+        self.logger.warning('DUCO_READ_DIAG %s',
+                            json.dumps(payload, ensure_ascii=True, separators=(',', ':')))
+
+    def timeout(self, port, command, received, started_at, read_only=False):
+        try:
+            if (not read_only or command != 'SensorCtrlInfo' or STOP.is_set()
+                    or self.timeout_events >= 24 or not self.active()):
+                return
+            self.timeout_events += 1
+            frame = bytes(received)
+            tail = frame[-32:]
+            self._emit('read_timeout', {
+                'command': command, 'bytes': len(frame),
+                'elapsed_s': round(max(0, self.clock() - started_at), 3),
+                'port_generation': self.port_generation if port is self.port else None,
+                'tail_bytes': len(tail), 'tail_hex': tail.hex(), 'tail_escaped': repr(tail),
+                'has_cr': b'\r' in frame, 'has_lf': b'\n' in frame,
+                'gt_count': frame.count(b'>'), 'prompt_at_end': bool(READ_PROMPT.search(frame)),
+            })
+        except Exception:
+            pass
+
+    def availability(self, previous, current, verified, status, announced,
+                     enabled, maximum_known, proposal_pending):
+        try:
+            if (previous == current or self.availability_events >= 48
+                    or not self.active()):
+                return
+            self.availability_events += 1
+            self._emit('control_availability', {
+                'previous': previous, 'current': current, 'verified': bool(verified),
+                'status': str(status)[:32], 'announced': bool(announced),
+                'enabled': bool(enabled), 'maximum_known': bool(maximum_known),
+                'proposal_pending': bool(proposal_pending),
+                'port_generation': self.port_generation,
+            })
+        except Exception:
+            pass
+
+
+_READ_DIAG = ReadDiagnostics(_read_diag_expiry())
+
+# Optional read batches only. Safety measurement/authorisation paths bypass this.
+READ_SCHEDULE_PATCH = 'duco-read-spread-20270101-1'
+BACKGROUND_QUIET = 60
+BACKGROUND_GOOD_MEASUREMENTS = 2
+BACKGROUND_MIN_GAP = 10
+
+
+class BackgroundReadSchedule:
+    """One optional batch per new normal measurement on a settled UART."""
+    def __init__(self, clock=None):
+        self.clock = clock if clock is not None else time.monotonic
+        self.port = None
+        self.retries = None
+        self.good_measurements = 0
+        self.quiet_until = self.clock() + BACKGROUND_QUIET
+        self.next_optional = 0
+        self.sequence = 0
+        self.event = None
+        self.used_event = None
+
+    def observe_port(self, port, retries):
+        if port is not self.port or retries != self.retries:
+            self.port, self.retries = port, retries
+            self.good_measurements = 0
+            self.quiet_until = self.clock() + BACKGROUND_QUIET
+            self.event = None
+
+    def begin_cycle(self, port, retries):
+        self.event = None
+        self.observe_port(port, retries)
+
+    def failed(self, port, retries):
+        self.observe_port(port, retries)
+        self.good_measurements = 0
+        self.quiet_until = self.clock() + BACKGROUND_QUIET
+        self.event = None
+
+    def measured(self, port, retries, normal=True):
+        self.observe_port(port, retries)
+        if not normal or port is None:
+            self.good_measurements = 0
+            self.event = None
+            return
+        self.good_measurements += 1
+        self.sequence += 1
+        self.event = self.sequence
+
+    def ready(self):
+        now = self.clock()
+        return (self.port is not None and self.event is not None
+                and self.event != self.used_event
+                and self.good_measurements >= BACKGROUND_GOOD_MEASUREMENTS
+                and now >= self.quiet_until and now >= self.next_optional)
+
+    def claim(self):
+        if not self.ready():
+            return False
+        self.used_event = self.event
+        self.next_optional = self.clock() + BACKGROUND_MIN_GAP
+        return True
+
+
 
 def number(pattern, text):
     match = re.search(pattern, "\n".join(text.splitlines()), re.I | re.M)
@@ -89,9 +273,11 @@ def read_command(ser, command):
     if (command not in SAFE_COMMANDS and command not in DIAGNOSTIC_COMMANDS
             and command not in SERVICE_COMMANDS and command != PROFILE_COMMAND):
         raise ValueError("Niet toegestaan serial commando")
-    return exchange(ser, command, char_delay=0.004)
+    return exchange(ser, command, char_delay=READ_CHAR_DELAY, read_only=True)
 
-def exchange(ser, command, cleanup=False, char_delay=0.004, timeout=8):
+def exchange(ser, command, cleanup=False, char_delay=0.004, timeout=8, read_only=False):
+    if read_only and command not in (*MEASURE_COMMANDS, *DIAGNOSTIC_COMMANDS, *SERVICE_COMMANDS, PROFILE_COMMAND):
+        raise ValueError("Not an allowlisted read")
     ser.reset_input_buffer()
     for b in (command + "\r\n").encode("ascii"):
         written = ser.write(bytes([b]))
@@ -104,10 +290,12 @@ def exchange(ser, command, cleanup=False, char_delay=0.004, timeout=8):
         received.extend(ser.read(min(4096, ser.in_waiting or 1)))
         if len(received) > 16384:
             raise ValueError("Te groot antwoord")
-        if received.rstrip().endswith((b"\r>", b"\n>")):
+        if (READ_PROMPT.search(received) if read_only else
+                received.rstrip().endswith((b"\r>", b"\n>"))):
             if received.strip(b"\r\n \t>"):
                 break
     else:
+        _READ_DIAG.timeout(ser, command, received, deadline - timeout, read_only=read_only)
         raise TimeoutError(f"{command}: incomplete prompt ({len(received)} bytes)")
     raw = received.decode("ascii", errors="replace")
     lines = raw.splitlines()
@@ -122,6 +310,13 @@ def exchange(ser, command, cleanup=False, char_delay=0.004, timeout=8):
         not lines or lines[0].strip().lower() != command.lower() or
         any(line.strip().lower() == command.lower() for line in lines[1:])):
         raise ValueError(command + ": antwoord of echo onbetrouwbaar")
+    if read_only:
+        # Allow trailing standalone empty prompts, but not a prompt followed by
+        # more body text. Never assemble multiple replies into one read.
+        last_body = next((i for i in range(len(lines)-1, -1, -1)
+                          if lines[i].strip() not in ("", ">")), 0)
+        if any(line.strip() == ">" for line in lines[1:last_body]):
+            raise ValueError(command + ": extra prompt in reply")
     time.sleep(0.35)
     return "\r".join(lines)
 
@@ -143,6 +338,7 @@ class SerialLink:
         self.ser = None
         self.retries = 0
         self.failed_cycles = 0
+        self.successful_cycles = 0
 
     def open(self):
         if self.ser is None:
@@ -152,6 +348,7 @@ class SerialLink:
             self.ser = self.factory(self.path, 115200, timeout=0.1, write_timeout=2,
                                    xonxoff=False, rtscts=False, dsrdtr=False,
                                    exclusive=True)
+            _READ_DIAG.port_opened(self.ser)
             time.sleep(2) if STOP.is_set() else STOP.wait(2)
         return self.ser
 
@@ -169,7 +366,9 @@ class SerialLink:
                 raise InterruptedError("Gateway stopping")
             try:
                 ser = self.open()
-                return parse(*(read_command(ser, cmd) for cmd in MEASURE_COMMANDS))
+                result = parse(*(read_command(ser, cmd) for cmd in MEASURE_COMMANDS))
+                self.successful_cycles += 1
+                return result
             except (OSError, ValueError, KeyError) as err:
                 self.close()
                 if attempt:
@@ -214,8 +413,8 @@ class SerialLink:
 
     def compatible(self, cleanup=False):
         ser = self.open()
-        firmware = parse_diagnostic("SwVersion", exchange(ser, "SwVersion", cleanup=cleanup))
-        raw = exchange(ser, "BoardInfo", cleanup=cleanup)
+        firmware = parse_diagnostic("SwVersion", exchange(ser, "SwVersion", cleanup=True) if cleanup else read_command(ser, "SwVersion"))
+        raw = exchange(ser, "BoardInfo", cleanup=True) if cleanup else read_command(ser, "BoardInfo")
         board = parse_diagnostic("BoardInfo", raw)
         serials = re.findall(r"^\s*Serial\s*:\s*([A-Za-z0-9_-]+)\s*$", raw.replace("\r", "\n"), re.M)
         self.identity = None
@@ -227,14 +426,16 @@ class SerialLink:
 
     def diagnostics(self, cancelled=lambda: False):
         result = {}
-        for command in DIAGNOSTIC_COMMANDS:
+        # Help /all is a long optional command. Avoid it during periodic
+        # monitoring; actual successful reads establish command support.
+        for command in CORE_DIAGNOSTIC_COMMANDS:
             if STOP.is_set() or cancelled():
                 break
             try:
                 result.update(parse_diagnostic(command, read_command(self.open(), command)))
-            except (OSError, ValueError, KeyError):
+            except (OSError, ValueError, KeyError) as err:
                 self.close()
-                LOG.warning("Optional DUCO diagnostic unavailable: %s", command)
+                LOG.warning("Optional DUCO diagnostic unavailable: %s (%s)%s", command, type(err).__name__, safe_read_detail(err))
                 # Reacquire on the next regular measurement, not during a diagnostic burst.
                 break
         return result
@@ -326,6 +527,8 @@ DIAGNOSTIC_SENSORS = {
     "read_commands": "Read commands",
     "serial_retries": "Serial retries",
     "failed_cycles": "Failed cycles",
+    "successful_cycles": "Successful cycles",
+    "service_read_failures": "Service read failures",
 }
 
 
@@ -334,12 +537,16 @@ def diagnostic_payloads():
               "manufacturer": "DUCO", "model": "USB serial MQTT gateway",
               "sw_version": VERSION}
     for key, name in DIAGNOSTIC_SENSORS.items():
-        yield "homeassistant/sensor/duco_gateway/" + key + "/config", {
+        payload = {
             "name": name, "unique_id": "duco_gateway_" + key,
             "state_topic": BASE + "/diagnostics",
             "value_template": "{{ value_json." + key + " }}",
             "availability_topic": BASE + "/availability",
             "expire_after": 120, "entity_category": "diagnostic", "device": device}
+        if key in ("serial_retries", "failed_cycles", "successful_cycles", "service_read_failures"):
+            # Current values remain process-local counters; HA can collect reset-aware statistics.
+            payload["state_class"] = "total_increasing"
+        yield "homeassistant/sensor/duco_gateway/" + key + "/config", payload
 
 
 # Only this exact firmware/board is eligible for experimental active control.
@@ -1182,6 +1389,7 @@ SERVICE_LABELS = {
 SERVICE_PATH = Path("/var/lib/duco-gateway/service-inventory")
 SERVICE_INTERVAL = 900
 SERVICE_MAX_AGE = 1200
+SERVICE_RETRY_DELAYS = (30, 60, 120)
 SERVICE_BASE = BASE + "/service"
 
 def parse_service_parameters(command, raw):
@@ -1344,6 +1552,8 @@ class ServiceInventory:
         self.stale = False
         self.error = False
         self.collecting_port = None
+        self.failures = 0
+        self.consecutive_failures = 0
 
     def abort(self):
         self.groups = {}
@@ -1355,6 +1565,10 @@ class ServiceInventory:
         # A new serial connection must read again without the old 15-min wait.
         if not self.error:
             self.next_read = 0
+
+    def background_allowed(self, attempted):
+        """Never interleave optional background serial queries with a snapshot."""
+        return not attempted and not self.groups
 
     def reconcile_identity(self, identity):
         if (self.captured_identity is not None and identity is not None
@@ -1385,9 +1599,13 @@ class ServiceInventory:
         except (OSError, ValueError, KeyError) as err:
             self.abort()
             self.stale = self.error = True
-            self.next_read = self.clock() + 120
+            self.failures += 1
+            self.consecutive_failures += 1
+            delay = SERVICE_RETRY_DELAYS[min(self.consecutive_failures - 1, len(SERVICE_RETRY_DELAYS) - 1)]
+            self.next_read = self.clock() + delay
             link.close()
-            LOG.warning("Read-only service inventory incomplete: %s (%s)%s", command, type(err).__name__, safe_read_detail(err))
+            LOG.warning("Read-only service inventory incomplete: %s (%s)%s; retry in %ds", command, type(err).__name__, safe_read_detail(err), delay)
+        return True  # attempted one read, even if it failed
 
     def capture(self, groups, link):
         archived = save_service_snapshot(groups, self.path)
@@ -1412,6 +1630,7 @@ class ServiceInventory:
         self.captured_identity, self.captured_port = link.identity, link.ser
         self.next_read = self.captured + SERVICE_INTERVAL
         self.stale = self.error = False
+        self.consecutive_failures = 0
         self.abort()
         LOG.info("Read-only service inventory archived; 45 parameters")
 
@@ -1971,6 +2190,8 @@ def parse_control_flag(raw):
 
 def run(cfg):
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    _READ_DIAG.started()
+    LOG.info("DUCO_READ_SCHEDULE patch=duco-read-spread-20270101-1 quiet=60 good=2 optional_gap=10")
     inbox = Inbox()
     need_discovery = threading.Event()
     enabled = CONTROL_FLAG.is_file() and not Path("/var/lib/duco-gateway/commissioning/pending.json").exists()
@@ -2029,6 +2250,7 @@ def run(cfg):
             if not msg.is_published():
                 raise TimeoutError("MQTT bevestiging ontbreekt")
 
+    background = BackgroundReadSchedule()
     next_measure = next_diag = next_verify = 0
     data = None
     diag = {}
@@ -2049,6 +2271,7 @@ def run(cfg):
                 next_measure = 0
                 next_control_state = 0
             now = time.monotonic()
+            background.begin_cycle(link.ser, link.retries)
             if enabled and not control.owned and not control.verified and now >= next_verify:
                 next_verify = now + 30
                 try:
@@ -2089,9 +2312,17 @@ def run(cfg):
                 # use a shorter cycle and do not run optional diagnostics.
                 if now >= next_measure:
                     try:
+                        measurement_port = link.ser
                         data = link.measure()
+                        # A full measurement retry can reopen the UART. Do not
+                        # retain authorisation or partial service groups across it.
+                        if measurement_port is not None and measurement_port is not link.ser and not control.owned:
+                            control.verified = False
+                            next_verify = 0
                         was_owned = control.owned
                         control.observe(data)
+                        background.measured(link.ser, link.retries,
+                                            normal=not control.owned and not was_owned)
                         next_measure = time.monotonic() + (5 if control.owned else (1 if was_owned else 25))
                     except Exception as err:
                         data = None
@@ -2101,6 +2332,7 @@ def run(cfg):
                             control.restore("serial read failed")
                         else:
                             control.verified = False
+                        background.failed(link.ser, link.retries)
                         LOG.warning("Meetcyclus overgeslagen: %s", type(err).__name__)
                         next_measure = time.monotonic() + 5
                         if online:
@@ -2111,24 +2343,34 @@ def run(cfg):
                             publish(BASE + "/availability", "online", True)
                             LOG.info("Geldige DUCO meting; HA sensoren online")
                             announced = True
-                        payload = {key: diag.get(key, "unknown") for key in
-                                   ("firmware", "board", "core_status", "read_commands")}
-                        payload.update(serial_retries=link.retries, failed_cycles=link.failed_cycles)
-                        publish(BASE + "/diagnostics", json.dumps(payload, ensure_ascii=False))
                         if diag_port is not link.ser or link.ser is None:
                             inventory.invalidate()
                             if diag_port is not None:
-                                # Identity from a previous serial connection cannot
-                                # authorize the next inventory; schedule one recheck.
+                                # Never report old port diagnostics as current.
                                 next_diag = 0
                                 diag_port = None
+                        current_diag = diag if diag_port is link.ser else {}
+                        payload = {key: current_diag.get(key, "unknown") for key in
+                                   ("firmware", "board", "core_status")}
+                        observed_commands = list(MEASURE_COMMANDS)
+                        for command, key in zip(CORE_DIAGNOSTIC_COMMANDS, ("firmware", "board", "core_status")):
+                            if key in current_diag and current_diag[key] != "unknown":
+                                observed_commands.append(command)
+                        payload["read_commands"] = ", ".join(observed_commands)
+                        payload.update(serial_retries=link.retries, failed_cycles=link.failed_cycles,
+                                       successful_cycles=link.successful_cycles, service_read_failures=inventory.failures)
+                        publish(BASE + "/diagnostics", json.dumps(payload, ensure_ascii=False))
                         inventory.reconcile_identity(link.identity)
+                        # Preserve the old local abort guards without doing a serial read.
+                        if (control.owned or was_owned or bool(inbox.items)
+                                or proposals.request is not None or data['mode'] != 'AUTO'
+                                or data['override_raw'] != 255 or data['countdown'] != 0
+                                or current_diag.get('firmware') != '14033.5.4.0'
+                                or current_diag.get('board') != 'DUCO BMB-BASIC 2V3'
+                                or current_diag.get('core_status') != 'no_error'):
+                            inventory.abort()
+                        # Publish existing display data; optional reads are scheduled below.
                         publish(SERVICE_BASE + "/state", json.dumps(inventory.display_state()))
-                        # One bounded read using only fresh idle data; never while
-                        # a gateway-owned boost or queued control request exists.
-                        inventory.step(link, data, diag if diag_port is link.ser else {},
-                                       control.owned or was_owned or bool(inbox.items)
-                                       or control.profile_refresh_due())
                         if link.ser is None:
                             control.verified = False
                             next_verify = 0
@@ -2167,6 +2409,9 @@ def run(cfg):
                     available = "online" if enabled and control.verified and control.maximum is not None and announced and control.status in ("idle", "boost") and not proposals.blocking() and proposals.request is None else "offline"
                     if available != last_control_avail:
                         publish(CONTROL_BASE + "/availability", available, True)
+                        _READ_DIAG.availability(last_control_avail, available, control.verified,
+                                                control.status, announced, enabled,
+                                                control.maximum is not None, proposals.request is not None)
                         last_control_avail = available
                     # State updates on demand / active timer, with no broker queue.
                     if item or now >= next_control_state:
@@ -2175,30 +2420,58 @@ def run(cfg):
                         publish(SERVICE_BASE + "/proposal/availability",
                                 "online" if proposals.available(enabled,control.owned,data) and announced else "offline",True)
                         next_control_state = now + (5 if control.owned else 25)
-                # Prioritize the six profile fields over optional diagnostics.
-                # A useful serial reconnect is due immediately; optional Help
-                # or service inventory failures cannot hold it for 15 minutes.
-                profile_attempted = False
-                if (not control.owned and online and not inbox.items and
-                        control.profile_refresh_due() and data is not None and
-                        data["mode"] == "AUTO" and data["override_raw"] == 255 and
-                        data["countdown"] == 0):
-                    profile_attempted = True
-                    control.refresh_profiles(cancelled=lambda: bool(inbox.items))
-                    next_control_state = 0
-                    if link.ser is None:
-                        next_verify = 0
-                        next_measure = 0
-                if (not profile_attempted and not control.owned and online and now >= next_diag
-                        and not inbox.items and link.ser is not None):
-                    diag = link.diagnostics(cancelled=lambda: bool(inbox.items))
-                    diag_port = link.ser
-                    if link.ser is None:
-                        control.verified = False
-                        next_verify = 0
-                        next_measure = 0
-                    next_diag = time.monotonic() + (DIAGNOSTIC_INTERVAL if len(diag) == 4 else 120)
+                # Optional batches only follow a newly completed normal measure.
+                # Revalidate ownership/inbox after deadlines and user actions.
+                background.observe_port(link.ser, link.retries)
+                if (background.ready() and not control.owned
+                        and (not enabled or control.verified) and online and not inbox.items
+                        and not need_discovery.is_set() and proposals.request is None
+                        and data is not None):
+                    current_diag = diag if diag_port is link.ser else {}
+                    idle_auto = (data['mode'] == 'AUTO' and data['override_raw'] == 255
+                                 and data['countdown'] == 0)
+                    service_ready = (
+                        idle_auto and time.monotonic() >= inventory.next_read
+                        and current_diag.get('firmware') == '14033.5.4.0'
+                        and current_diag.get('board') == 'DUCO BMB-BASIC 2V3'
+                        and current_diag.get('core_status') == 'no_error')
+                    kind = None
+                    # Preserve a partial same-port snapshot; no interleaving.
+                    if inventory.groups and service_ready:
+                        kind = 'service'
+                    elif time.monotonic() >= next_diag:
+                        kind = 'diagnostics'
+                    elif idle_auto and control.profile_refresh_due():
+                        kind = 'profiles'
+                    elif service_ready:
+                        kind = 'service'
+                    if kind is not None and background.claim():
+                        if kind == 'service':
+                            inventory.step(link, data, current_diag,
+                                           control.owned or bool(inbox.items)
+                                           or proposals.request is not None)
+                            publish(SERVICE_BASE + '/state',
+                                    json.dumps(inventory.display_state()))
+                        elif kind == 'profiles':
+                            control.refresh_profiles(cancelled=lambda: bool(inbox.items))
+                            next_control_state = 0
+                        else:
+                            diag = link.diagnostics(cancelled=lambda: bool(inbox.items))
+                            diag_port = link.ser
+                            next_diag = time.monotonic() + (
+                                DIAGNOSTIC_INTERVAL
+                                if len(diag) == len(CORE_DIAGNOSTIC_COMMANDS)
+                                and all(v != 'unknown' for v in diag.values()) else 120)
+                        if link.ser is None:
+                            control.verified = False
+                            next_verify = 0
+                            next_measure = 0
+                            background.failed(link.ser, link.retries)
+                        else:
+                            background.observe_port(link.ser, link.retries)
+
             except Exception as err:
+                background.failed(link.ser, link.retries)
                 LOG.warning("Gateway cycle: %s", type(err).__name__)
                 if control.owned:
                     control.restore("gateway cycle failure")
