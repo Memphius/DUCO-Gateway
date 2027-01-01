@@ -4,6 +4,10 @@
 a DucoBox Silent and Home Assistant via local MQTT. This is not an official DUCO
 product. No Internet or cloud service is needed during operation.
 
+## Optional diagnostic follow-up
+
+Later field operation still produced incomplete serial replies after the read-spread change. The original source of `LOG DATA LOST` remains unresolved. [Complete passive diagnostics v2](patches/read-diag-v2-20270101) adds a separately built, exact-source-guarded 24-hour evidence update and one bounded read-only report command. It adds no device polls and preserves parser/timeouts/control behavior. This is diagnostic work, not a proven serial repair; the root gateway and regular distribution remain the read-spread baseline.
+
 ## Current stability candidate (1 January 2027)
 
 The repository now includes the exact gateway source used for the installed
