@@ -1,0 +1,61 @@
+# Optional read batches only. Safety measurement/authorisation paths bypass this.
+READ_SCHEDULE_PATCH = 'duco-read-spread-20270101-1'
+BACKGROUND_QUIET = 60
+BACKGROUND_GOOD_MEASUREMENTS = 2
+BACKGROUND_MIN_GAP = 10
+
+
+class BackgroundReadSchedule:
+    """One optional batch per new normal measurement on a settled UART."""
+    def __init__(self, clock=None):
+        self.clock = clock if clock is not None else time.monotonic
+        self.port = None
+        self.retries = None
+        self.good_measurements = 0
+        self.quiet_until = self.clock() + BACKGROUND_QUIET
+        self.next_optional = 0
+        self.sequence = 0
+        self.event = None
+        self.used_event = None
+
+    def observe_port(self, port, retries):
+        if port is not self.port or retries != self.retries:
+            self.port, self.retries = port, retries
+            self.good_measurements = 0
+            self.quiet_until = self.clock() + BACKGROUND_QUIET
+            self.event = None
+
+    def begin_cycle(self, port, retries):
+        self.event = None
+        self.observe_port(port, retries)
+
+    def failed(self, port, retries):
+        self.observe_port(port, retries)
+        self.good_measurements = 0
+        self.quiet_until = self.clock() + BACKGROUND_QUIET
+        self.event = None
+
+    def measured(self, port, retries, normal=True):
+        self.observe_port(port, retries)
+        if not normal or port is None:
+            self.good_measurements = 0
+            self.event = None
+            return
+        self.good_measurements += 1
+        self.sequence += 1
+        self.event = self.sequence
+
+    def ready(self):
+        now = self.clock()
+        return (self.port is not None and self.event is not None
+                and self.event != self.used_event
+                and self.good_measurements >= BACKGROUND_GOOD_MEASUREMENTS
+                and now >= self.quiet_until and now >= self.next_optional)
+
+    def claim(self):
+        if not self.ready():
+            return False
+        self.used_event = self.event
+        self.next_optional = self.clock() + BACKGROUND_MIN_GAP
+        return True
+

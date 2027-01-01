@@ -1,0 +1,50 @@
+                # Optional batches only follow a newly completed normal measure.
+                # Revalidate ownership/inbox after deadlines and user actions.
+                background.observe_port(link.ser, link.retries)
+                if (background.ready() and not control.owned
+                        and (not enabled or control.verified) and online and not inbox.items
+                        and not need_discovery.is_set() and proposals.request is None
+                        and data is not None):
+                    current_diag = diag if diag_port is link.ser else {}
+                    idle_auto = (data['mode'] == 'AUTO' and data['override_raw'] == 255
+                                 and data['countdown'] == 0)
+                    service_ready = (
+                        idle_auto and time.monotonic() >= inventory.next_read
+                        and current_diag.get('firmware') == '14033.5.4.0'
+                        and current_diag.get('board') == 'DUCO BMB-BASIC 2V3'
+                        and current_diag.get('core_status') == 'no_error')
+                    kind = None
+                    # Preserve a partial same-port snapshot; no interleaving.
+                    if inventory.groups and service_ready:
+                        kind = 'service'
+                    elif time.monotonic() >= next_diag:
+                        kind = 'diagnostics'
+                    elif idle_auto and control.profile_refresh_due():
+                        kind = 'profiles'
+                    elif service_ready:
+                        kind = 'service'
+                    if kind is not None and background.claim():
+                        if kind == 'service':
+                            inventory.step(link, data, current_diag,
+                                           control.owned or bool(inbox.items)
+                                           or proposals.request is not None)
+                            publish(SERVICE_BASE + '/state',
+                                    json.dumps(inventory.display_state()))
+                        elif kind == 'profiles':
+                            control.refresh_profiles(cancelled=lambda: bool(inbox.items))
+                            next_control_state = 0
+                        else:
+                            diag = link.diagnostics(cancelled=lambda: bool(inbox.items))
+                            diag_port = link.ser
+                            next_diag = time.monotonic() + (
+                                DIAGNOSTIC_INTERVAL
+                                if len(diag) == len(CORE_DIAGNOSTIC_COMMANDS)
+                                and all(v != 'unknown' for v in diag.values()) else 120)
+                        if link.ser is None:
+                            control.verified = False
+                            next_verify = 0
+                            next_measure = 0
+                            background.failed(link.ser, link.retries)
+                        else:
+                            background.observe_port(link.ser, link.retries)
+
