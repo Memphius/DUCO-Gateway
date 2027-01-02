@@ -1,5 +1,32 @@
 # Release history
 
+## 1.1.6 optional read-loss and lower-rate follow-up (2 January 2027)
+
+- Add portable, exact-source builders and standalone maintenance installers for
+  early read-loss rejection and the subsequent verified-idle interval change.
+  The root gateway and regular distribution retain the read-spread baseline.
+- Reject `LOG DATA LOST` / `LOGDATA LOST` in read-only responses as soon as the
+  marker arrives. Do not accept the partial data, relax framing, change write
+  acknowledgement handling or extend the existing eight-second timeout.
+- Change only the successful verified-idle measurement pause from 25 to 60
+  seconds. Preserve owned/release/failure cadences, control heartbeat, command
+  preflight, cache age limits, expiry and recovery rules. Add a startup marker
+  to distinguish the low-rate source while VERSION remains 1.1.6.
+- Add synthetic serial, stateful scheduler and installer tests, plus CI for the
+  reproducible follow-up chain. Private household frames and reports are not
+  part of the public test material.
+- Field status: the low-rate source was installed with a new valid measurement;
+  a roughly 62-second natural interval was observed. Later data loss after the
+  separate one-shot console experiment shows that its acknowledgement did not
+  establish a verified mask or lasting repair. Complete background refresh,
+  representative error rate and shower response remain open.
+
+## 1.1.6 optional passive diagnostics v2 (1 January 2027)
+
+- Add reproducible, opt-in 24-hour read failure diagnostics with bounded raw fragments, prior-read metadata, operation/phase attribution and numeric profile comparison. Preserve the exact root read-spread gateway and normal distribution.
+- Add an exact-source maintenance installer/rollback and a current-invocation read-only report with bounded journal, clock and kernel evidence. No new UART/MQTT polls, parser relaxation, timeout change or firmware setter.
+- 360 offline private-delivery tests pass. Subsequent field retries and incomplete SERVICE/profile reads remain unresolved; the earlier short zero-counter observation was not durable acceptance. This update captures evidence rather than claiming a permanent serial fix.
+
 ## 1.1.6 + read-spread hotfix — candidate (1 January 2027)
 
 - Synchronise the repository with the installed 1.1.6 stability candidate and

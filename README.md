@@ -4,6 +4,30 @@
 a DucoBox Silent and Home Assistant via local MQTT. This is not an official DUCO
 product. No Internet or cloud service is needed during operation.
 
+## Optional serial follow-up (2 January 2027)
+
+Later field operation still produced incomplete serial replies after the
+read-spread change. The original source of `LOG DATA LOST` remains unresolved.
+The following exact-source modules build a separate opt-in sequence:
+
+1. [Passive diagnostics v2](patches/read-diag-v2-20270101) observes existing
+   calls within a bounded 24-hour window and provides a read-only report.
+2. [Early read-loss rejection](patches/read-repair-20270101) rejects a received
+   lost-output marker immediately instead of waiting for the missing prompt.
+   It keeps incomplete replies rejected and leaves write acknowledgements intact.
+3. [Verified-idle read interval](patches/low-rate-20270102) changes the pause
+   after a successful verified-idle measurement from 25 to 60 seconds. Other
+   control-state cadences and the normal failed-cycle schedule remain unchanged.
+
+The source builders and standalone installers reproduce the installed follow-up
+hashes. The last module was installed and a roughly 62-second natural
+measurement cadence was observed. This is short initial evidence; complete
+background refresh and long-term stability remain to be established. A slower
+humidity update may delay a Home Assistant shower trigger by roughly 35 seconds.
+See the [follow-up status and limitations](docs/serial-follow-up-status.md).
+The root gateway and regular distribution remain the read-spread baseline
+described below. These modules do not add a console SET or firmware update.
+
 ## Current stability candidate (1 January 2027)
 
 The repository now includes the exact gateway source used for the installed

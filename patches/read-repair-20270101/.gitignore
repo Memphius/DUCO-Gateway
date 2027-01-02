@@ -1,0 +1,4 @@
+/build/
+/.installer-tests/
+__pycache__/
+*.pyc
